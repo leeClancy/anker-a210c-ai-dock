@@ -446,86 +446,96 @@ def render_quota_card(
 
 def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
     """
-    多任务状态雷达（最多展示最近 4 个活跃 AI 项目状态，4 个指甲盖屏一眼扫清）：
-    tasks: [{"project": "安克拓展坞", "status": "working"|"done"|"waiting"|"pending"|"error", "updated_at": ...}, ...]
+    与双进度条额度页 100% 统一家族设计语言的多任务状态雷达：
+    - 顶栏：完全对齐额度页（左上角迷你动态圆宝 + Tasks + 右上角状态/时间 + 细分割线）
+    - 主体：纯黑无框融边，最多展示最近 3 个活跃项目，每行「状态光点 + 超大项目名 + 安克圆角胶囊」
     """
     W, H = 1280, 960
     BG = (0, 0, 0)
-    ANKER_CYAN = (46, 204, 255)
-    ANKER_GREEN = (0, 214, 143)
-    ANKER_AMBER = (255, 176, 32)
+    ANKER_CYAN = (0, 169, 224)
+    ANKER_CYAN_HI = (64, 212, 255)
+    ANKER_GREEN = (0, 200, 134)
+    ANKER_GREEN_HI = (64, 236, 174)
+    ANKER_AMBER = (245, 168, 32)
+    ANKER_AMBER_HI = (255, 206, 96)
     ANKER_RED = (235, 79, 0)
+    ANKER_RED_HI = (255, 136, 72)
     ANKER_DIVIDER = (26, 28, 32)
-    ROW_BG = (14, 16, 20)
+    ROW_LINE = (22, 24, 28)
     TEXT_WHITE = (255, 255, 255)
-    TEXT_MUTED = (146, 152, 162)
+    TEXT_MUTED = (164, 170, 180)
 
     STATUS_STYLE = {
-        "working": (ANKER_CYAN, (10, 56, 76), "工作中"),
-        "done": (ANKER_GREEN, (8, 52, 36), "已完成"),
-        "waiting": (ANKER_AMBER, (56, 38, 8), "等你定"),
-        "pending": (ANKER_AMBER, (56, 38, 8), "待推进"),
-        "error": (ANKER_RED, (58, 18, 6), "出错了"),
+        "working": (ANKER_CYAN, ANKER_CYAN_HI, "工作中"),
+        "done": (ANKER_GREEN, ANKER_GREEN_HI, "已完成"),
+        "waiting": (ANKER_AMBER, ANKER_AMBER_HI, "等你定"),
+        "pending": (ANKER_AMBER, ANKER_AMBER_HI, "待推进"),
+        "error": (ANKER_RED, ANKER_RED_HI, "出错了"),
     }
 
     img = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(img)
 
-    # 顶栏：雷达小绿/青点 + RADAR + 右上角活跃数
-    running_cnt = sum(1 for t in tasks if t.get("status") == "working")
-    dot_col = ANKER_CYAN if running_cnt > 0 else ANKER_GREEN
-    draw.ellipse([68, 72, 112, 116], fill=dot_col)
-    draw.ellipse([56, 60, 124, 128], outline=(dot_col[0] // 4, dot_col[1] // 4, dot_col[2] // 4), width=6)
+    items = (tasks or [])[:3]
+    running_cnt = sum(1 for t in items if t.get("status") == "working")
+    has_err = any(t.get("status") == "error" for t in items)
 
-    f_hdr = load_latin_font(56, bold=True)
-    draw.text((144, 62), "RADAR", font=f_hdr, fill=TEXT_WHITE)
+    # 顶栏迷你圆宝（与额度页完全同一尺寸、坐标与表情语言）
+    avatar_pct = 10 if has_err else (50 if running_cnt > 0 else 90)
+    draw_mini_avatar_icon(draw, cx=116, cy=108, r=52, pct=avatar_pct)
 
-    summary = f"{running_cnt} RUN" if running_cnt > 0 else time.strftime("%H:%M")
-    f_meta = load_latin_font(46, bold=True if running_cnt > 0 else False)
-    sb = draw.textbbox((0, 0), summary, font=f_meta)
-    draw.text((W - 68 - (sb[2] - sb[0]) - sb[0], 94 - (sb[3] - sb[1]) / 2 - sb[1]), summary, font=f_meta, fill=(ANKER_CYAN if running_cnt > 0 else TEXT_MUTED))
+    f_brand = load_latin_font(62, bold=True)
+    draw.text((194, 70), "Tasks", font=f_brand, fill=TEXT_WHITE)
 
-    draw.line([(68, 164), (W - 68, 164)], fill=ANKER_DIVIDER, width=4)
+    right_txt = f"{running_cnt} RUN" if running_cnt > 0 else time.strftime("%H:%M")
+    f_time = load_latin_font(50, bold=(running_cnt > 0))
+    tb = draw.textbbox((0, 0), right_txt, font=f_time)
+    draw.text(
+        (W - 68 - (tb[2] - tb[0]) - tb[0], 108 - (tb[3] - tb[1]) / 2 - tb[1]),
+        right_txt,
+        font=f_time,
+        fill=(ANKER_CYAN_HI if running_cnt > 0 else TEXT_MUTED),
+    )
 
-    items = (tasks or [])[:4]
+    draw.line([(68, 196), (W - 68, 196)], fill=ANKER_DIVIDER, width=4)
+
     if not items:
-        draw_centered_text(draw, W // 2, 540, "暂无活跃任务", load_cjk_font(72), TEXT_MUTED)
+        draw_centered_text(draw, W // 2, 560, "暂无活跃任务", load_cjk_font(76), TEXT_MUTED)
         return encode_baseline_jpeg(img, quality=94)
 
-    f_proj = load_cjk_font(68)
-    f_tag = load_cjk_font(48)
+    f_proj = load_cjk_font(78)
+    f_pill = load_cjk_font(42)
 
-    y_start = 204
-    row_h = 158
-    row_gap = 22
+    # 3 行舒展纯黑无框排布（与额度页呼吸感完全一致）
+    area_top = 224
+    row_h = 228
 
     for idx, item in enumerate(items):
-        y0 = y_start + idx * (row_h + row_gap)
-        y1 = y0 + row_h
-        cy = (y0 + y1) // 2
+        cy = area_top + idx * row_h + row_h // 2
+        if idx > 0:
+            ly = area_top + idx * row_h
+            draw.line([(68, ly), (W - 68, ly)], fill=ROW_LINE, width=3)
 
         st = str(item.get("status") or "done")
-        col, glow, label = STATUS_STYLE.get(st, STATUS_STYLE["done"])
+        c_l, c_r, label = STATUS_STYLE.get(st, STATUS_STYLE["done"])
 
-        # 极克制的深色圆角行底（运行中行带细青边框凸显）
-        outline = col if st == "working" else (28, 30, 36)
-        draw.rounded_rectangle([64, y0, W - 64, y1], radius=32, fill=ROW_BG, outline=outline, width=(5 if st == "working" else 3))
+        # 左侧状态光点
+        lx = 96
+        draw.ellipse([lx - 26, cy - 26, lx + 26, cy + 26], fill=(c_l[0] // 5, c_l[1] // 5, c_l[2] // 5))
+        draw.ellipse([lx - 15, cy - 15, lx + 15, cy + 15], fill=c_r)
 
-        # 左侧状态光灯
-        lx = 128
-        draw.ellipse([lx - 30, cy - 30, lx + 30, cy + 30], fill=glow)
-        draw.ellipse([lx - 18, cy - 18, lx + 18, cy + 18], fill=col)
+        # 右侧安克风圆角胶囊（与额度页 5H / WEEK 胶囊完全同款！）
+        pw = 204
+        ph = 72
+        px0 = W - 68 - pw
+        py0 = cy - ph // 2
+        pill_bg = (c_l[0] // 7, c_l[1] // 7, c_l[2] // 7)
+        draw.rounded_rectangle([px0, py0, px0 + pw, py0 + ph], radius=ph // 2, fill=pill_bg, outline=c_l, width=4)
+        draw_centered_text(draw, px0 + pw // 2, cy, label, f_pill, c_r)
 
-        # 右侧状态词（固定右对齐）
-        tb = draw.textbbox((0, 0), label, font=f_tag)
-        tw = tb[2] - tb[0]
-        th = tb[3] - tb[1]
-        tag_x = W - 104 - tw
-        draw.text((tag_x - tb[0], cy - th / 2 - tb[1]), label, font=f_tag, fill=col)
-
-        # 中间超大清晰项目名（自动按可用宽度截断）
+        # 中间超大纯白项目名
         name = clean_project_name(str(item.get("project") or "AI"))
-        max_name_w = tag_x - 208
+        max_name_w = px0 - 196
         nb = draw.textbbox((0, 0), name, font=f_proj)
         if (nb[2] - nb[0]) > max_name_w:
             while len(name) > 2:
@@ -536,7 +546,7 @@ def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
                     name = cand
                     break
             nb = draw.textbbox((0, 0), name, font=f_proj)
-        draw.text((186 - nb[0], cy - (nb[3] - nb[1]) / 2 - nb[1]), name, font=f_proj, fill=TEXT_WHITE)
+        draw.text((156 - nb[0], cy - (nb[3] - nb[1]) / 2 - nb[1]), name, font=f_proj, fill=TEXT_WHITE)
 
     return encode_baseline_jpeg(img, quality=94)
 
