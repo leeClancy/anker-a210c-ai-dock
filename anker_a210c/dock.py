@@ -206,32 +206,55 @@ def fetch_live_quota(state: Dict[str, Any], timeout: float = 12.0) -> Optional[D
 
 
 def fetch_antigravity_title(conv_id: str) -> Optional[str]:
+    """优先通过 ConversationService (annotations.title) 或本地只读 conversation_summaries.db 获取对话自定义标题"""
+    if not conv_id:
+        return None
+
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if not addr or not csrf or not conv_id:
-        return None
-    try:
-        req = urllib.request.Request(
-            f"http://{addr}/product.v1.ConversationService/GetConversation",
-            data=json.dumps({"conversationId": conv_id}).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": csrf,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            obj = json.loads(resp.read().decode("utf-8"))
-        conv = obj.get("conversation", obj)
-        title = (
-            conv.get("metadata", {}).get("title")
-            or conv.get("title")
-            or conv.get("state", {}).get("summary")
-        )
-        return str(title).strip() if title else None
-    except Exception:
-        return None
+    if addr and csrf:
+        try:
+            req = urllib.request.Request(
+                f"http://{addr}/product.v1.ConversationService/GetConversation",
+                data=json.dumps({"conversationId": conv_id}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+            conv = obj.get("conversation", obj)
+            title = (
+                conv.get("annotations", {}).get("title")
+                or conv.get("metadata", {}).get("title")
+                or conv.get("title")
+            )
+            if title and str(title).strip():
+                return str(title).strip()
+        except Exception:
+            pass
+
+    # 本地只读兜底：直接从 Antigravity conversation_summaries.db 读取 title（不依赖环境变量）
+    db_path = os.path.expanduser("~/.gemini/antigravity/conversation_summaries.db")
+    if os.path.exists(db_path):
+        try:
+            import sqlite3
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                row = con.execute(
+                    "SELECT title FROM conversation_summaries WHERE conversation_id = ?",
+                    (conv_id,),
+                ).fetchone()
+                if row and row[0] and str(row[0]).strip():
+                    return str(row[0]).strip()
+            finally:
+                con.close()
+        except Exception:
+            pass
+    return None
 
 
 def resolve_project_name(payload: Dict[str, Any]) -> str:
