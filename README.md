@@ -1,0 +1,119 @@
+# Anker A210C AI Dock
+
+把你的 **Anker Desktop USB-C Hub (`A210C`)** 桌面小屏变成专属 AI 状态与额度副屏！  
+原生直连 USB CDC 串口（**零第三方串口依赖**、**零后台常驻进程**），支持 **Antigravity / Claude Code / OpenAI Codex CLI / 任意自定义 AI**。
+
+<p align="center">
+  <img src="assets/preview_quota.jpg" width="180" alt="额度页" />
+  <img src="assets/preview_working.jpg" width="180" alt="正在工作中" />
+  <img src="assets/preview_done.jpg" width="180" alt="已完成" />
+  <img src="assets/preview_waiting.jpg" width="180" alt="等你决定" />
+</p>
+
+---
+
+## ✨ 特性
+
+- **发消息亮起「正在工作中」**：开始执行瞬间 0ms 切到星环能量圆宝，显示 3 秒后自动切回额度页（同轮自动去重，零闪烁、零 Flash 磨损）。
+- **分状态居中画报提醒**：
+  - 🟢 **已完成 (`done`)**：薄荷翠绿笑眼圆宝 + 超大项目名（自动去掉日期前缀）
+  - 🟠 **等你决定 (`waiting`)**：琥珀金好奇圆宝 + `?` 气泡（提问/审批时自动亮屏提醒）
+  - 🔴 **出错了 (`error`)**：珊瑚红 `× ×` 圆宝 + `!` 警示
+- **双横向渐变进度条额度页**：
+  - 专为 320×240 微型屏幕优化，大百分比 + 胶囊标 + 重置倒计时一眼可读；
+  - 剩余额度 **低于 20%** 自动变安克告警橙（`#EB4F00`），左上角迷你圆宝表情同步变化。
+- **无操作 2 分钟自动息屏**：无系统常驻守护进程，2 分钟无新操作自动切纯黑画面 + 最低亮度息屏，下次发消息瞬间唤醒。
+
+---
+
+## 🤖 一句话交给你的 AI 自动安装（For AI Agents）
+
+> **人类用户只需把本仓库链接发给你的 AI（Antigravity / Claude Code / Codex / Cursor 等），说一句：**
+> **「帮我把这款 Anker A210C 桌面副屏装上，并适配我现在用的 AI。」**
+
+### AI Agent 自动安装指令（请 AI 按以下 4 步执行）
+
+1. **检查硬件与串口占用**：
+   - 确认 Anker `A210C`（VID `0x291a`, PID `0x010c`）已连接，macOS 串口为 `/dev/cu.usbmodem*`，Linux 为 `/dev/ttyACM*`。
+   - 若 macOS 后台正在运行 `AnkerDockManager.app`，请先提示或退出它（否则会占用 CDC 串口）：
+     ```bash
+     osascript -e 'tell application "AnkerDockManager" to quit' 2>/dev/null || true
+     ```
+2. **安装唯一依赖（Pillow）**：
+   ```bash
+   python3 -m pip install -r requirements.txt
+   ```
+3. **判断当前运行的 AI 环境并运行一键安装脚本**：
+   - 如果你是 **Google Antigravity**：
+     ```bash
+     python3 setup_ai.py --ai antigravity
+     ```
+     *(若需自动读取实时额度，可顺手安装官方 `agy` CLI：`curl -fsSL https://antigravity.google/cli/install.sh | bash`，之后每次任务完成都会自动通过 `agy usage --json` 刷新额度)*
+   - 如果你是 **Claude Code**：
+     ```bash
+     python3 setup_ai.py --ai claude
+     ```
+   - 如果你是 **OpenAI Codex CLI**：
+     ```bash
+     python3 setup_ai.py --ai codex
+     ```
+   - 如果你是 **其他 AI / 自定义环境**：
+     ```bash
+     python3 setup_ai.py --ai generic --brand "YourAI"
+     ```
+     然后按你自身环境的 Hook / 回调机制，在对应时机调用下方 CLI 命令即可。
+4. **验证生效**：
+   ```bash
+   python3 -m anker_a210c.dock notify --project "HelloDock" --status done --hold 4
+   ```
+   若拓展坞屏幕亮起薄荷绿「已完成 · HelloDock」并在 4 秒后切回双进度条额度页，即安装成功！
+
+---
+
+## 🛠 通用 CLI 命令（适配任意 AI 或自定义脚本）
+
+```bash
+# 1. 初始化 3 个常驻槽位 (working / quota / black)
+python3 -m anker_a210c.dock init --ai generic --brand "Claude"
+
+# 2. 发送任务时：显示「正在工作中」3 秒后自动切回额度页
+python3 -m anker_a210c.dock working --hold 3
+
+# 3. 弹出状态提醒（done / waiting / error），停留 10 秒后切回额度页，2 分钟无操作自动息屏
+python3 -m anker_a210c.dock notify --project "MyProject" --status done --hold 10 --idle 120
+python3 -m anker_a210c.dock notify --project "MyProject" --status waiting --hold 15 --idle 120
+python3 -m anker_a210c.dock notify --project "MyProject" --status error --hold 10 --idle 120
+
+# 4. 更新额度百分比与重置倒计时（任意一条 < 20% 自动变橙色）
+python3 -m anker_a210c.dock quota --5h 68 --week 45 --h-reset "2h 30m" --w-reset "4d 12h"
+
+# 5. Antigravity 用户手动立即同步实时额度
+python3 -m anker_a210c.dock sync
+```
+
+### 为 Claude / Codex 接入自定义额度数据源
+
+在本地生成的 `state.json` 中设置 `"quota_cmd"` 为任意一条输出以下 JSON 格式的命令，每次任务完成后就会自动拉取并刷新额度页：
+
+```json
+{"five_hour_pct": 78, "weekly_pct": 54, "five_hour_reset": "3h 15m", "weekly_reset": "4d 10h"}
+```
+
+---
+
+## 📡 Anker A210C USB CDC 协议速查
+
+- **设备**：Anker A210C（VID `0x291a` / PID `0x010c`），USB CDC ACM 虚拟串口（`115200 8N1`）
+- **画面规格**：`320 × 240` Baseline JPEG（4:4:4，≤ `65520` bytes），MCU Flash 内置 **8 个槽位**，按 **CRC-16/CCITT-FALSE** 索引
+- **核心指令**：
+  - `02 38 02` / `02 38 00`：连接心跳 / 断开
+  - `02 1F <00|01>`：开关自定义屏保；`02 12 <10..100>`：设置亮度
+  - `02 20 <TLV 32B>` → `0A 20 00` → `02 21 <seq:u32BE> <chunk<=55B>` → `0A 21 10 ...`：上传单张 JPEG
+  - `02 19 <crc16_BE>`：按 CRC16 切换当前显示槽位
+  - `02 1A <crc16_BE>`：按 CRC16 删除单个槽位
+
+---
+
+## 📄 License
+
+[MIT License](LICENSE)
