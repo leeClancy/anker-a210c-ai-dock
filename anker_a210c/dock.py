@@ -605,10 +605,13 @@ def cmd_hook_stop(hold_sec: float = 10.0, idle_sec: float = 120.0) -> None:
     fully_idle = payload.get("fullyIdle", True)
 
     status: Optional[str] = "done"
-    if reason == "USER_CANCELED" or not fully_idle:
+    if reason == "USER_CANCELED":
         status = None
     elif reason in ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"):
         status = "error"
+    elif not fully_idle:
+        # 后台仍有挂起任务等待用户介入（如点击登录链接、粘贴验证码、审批等）
+        status = "pending"
     else:
         tpath = str(payload.get("transcriptPath") or "")
         if tpath and os.path.isfile(tpath):
@@ -666,9 +669,9 @@ def main():
     p_sl.add_argument("--seq", type=int, required=True)
     p_sl.add_argument("--delay", type=float, default=120.0)
 
-    p_n = sub.add_parser("notify", help="显示完成/等你决定/出错提醒并自动切回额度页")
+    p_n = sub.add_parser("notify", help="显示完成/等你决定/待推进/出错提醒并自动切回额度页")
     p_n.add_argument("--project", required=True)
-    p_n.add_argument("--status", choices=["done", "waiting", "error"], default="done")
+    p_n.add_argument("--status", choices=["done", "waiting", "pending", "error"], default="done")
     p_n.add_argument("--hold", type=float, default=10.0)
     p_n.add_argument("--idle", type=float, default=120.0)
 

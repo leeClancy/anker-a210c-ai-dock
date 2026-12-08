@@ -138,11 +138,12 @@ def render_status_card(project_name: str, status: str = "done") -> bytes:
 
     cx, cy, r = W // 2, 292, 186
 
-    if status == "waiting":
+    if status in ("waiting", "pending"):
         accent = (255, 176, 32)
         hi = (255, 224, 140)
         glow = (52, 34, 6)
-        badge_text = "等你决定"
+        badge_text = "待推进" if status == "pending" else "等你决定"
+        bubble_char = "…" if status == "pending" else "?"
         ink = (30, 18, 4)
 
         draw_orb_body(draw, cx, cy, r, accent, hi, glow)
@@ -152,7 +153,7 @@ def render_status_card(project_name: str, status: str = "done") -> bytes:
 
         bx, by, br = cx + 178, cy - 146, 52
         draw.ellipse([bx - br, by - br, bx + br, by + br], fill=(42, 30, 10), outline=accent, width=6)
-        draw_centered_text(draw, bx, by, "?", load_latin_font(64, bold=True), accent)
+        draw_centered_text(draw, bx, by, bubble_char, load_latin_font(64, bold=True), accent)
 
     elif status == "error":
         accent = (235, 79, 0)
