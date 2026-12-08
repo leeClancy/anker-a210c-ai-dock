@@ -127,11 +127,13 @@ def wake_screen(dev: A210CClient) -> None:
     dev.set_brightness(100)
 
 
-def update_task_list(state: Dict[str, Any], project: str, status: str) -> List[Dict[str, Any]]:
-    name = clean_project_name(project)
-    tasks = [t for t in state.get("tasks", []) if t.get("project") != name]
-    tasks.insert(0, {"project": name, "status": status, "updated_at": int(time.time())})
-    state["tasks"] = tasks[:4]
+def update_task_list(state: Dict[str, Any], task_id: str, label: str, status: str) -> List[Dict[str, Any]]:
+    """按 Agent/会话 ID 追踪最近 3 个活跃 Agent（同一工作区多并发 Agent 互不覆盖）"""
+    name = clean_project_name(label)
+    tid = (task_id or name).strip()
+    tasks = [t for t in state.get("tasks", []) if t.get("id", t.get("project")) != tid]
+    tasks.insert(0, {"id": tid, "project": name, "status": status, "updated_at": int(time.time())})
+    state["tasks"] = tasks[:3]
     return state["tasks"]
 
 
@@ -418,24 +420,37 @@ def cmd_quota(five_h: int, week: int, h_reset: Optional[str], w_reset: Optional[
     schedule_sleep_timer(state["activity_seq"], idle_sec)
 
 
-def cmd_working(project: str = "AI", hold_sec: float = 3.0) -> None:
-    """开始任务：更新多任务雷达为 working -> 唤醒并展示雷达 (3s) -> 切回额度页"""
+def resolve_agent_label(conv_id: str, fallback_project: str) -> str:
+    """优先使用 Agent 对话标题（区分同工作区多 Agent），无标题时回退项目名"""
+    if conv_id:
+        title = fetch_antigravity_title(conv_id)
+        if title:
+            return clean_project_name(title)
+    return clean_project_name(fallback_project)
+
+
+def cmd_working(project: str = "AI", task_id: str = "", hold_sec: float = 3.0) -> None:
+    """开始任务：按 Agent ID 更新多任务雷达为 working -> 唤醒并展示雷达 (3s) -> 切回额度页"""
     try:
         port = find_a210c_port()
     except FileNotFoundError:
         return
 
+    label = resolve_agent_label(task_id, project)
+    tid = task_id or label
     my_seq = None
     try:
         with serial_lock(timeout=5.0), A210CClient(port) as dev:
             state = load_state()
-            if state.get("on_air_active") or state.get("turn_working_shown"):
+            # 同一 Agent 在同一轮内不重复弹窗；但不同 Agent 启动时仍会更新雷达
+            active_working_ids = {t.get("id") for t in state.get("tasks", []) if t.get("status") == "working"}
+            if state.get("on_air_active") or tid in active_working_ids:
                 return
             dev.send_heartbeat()
             time.sleep(0.05)
             wake_screen(dev)
 
-            update_task_list(state, project, "working")
+            update_task_list(state, tid, label, "working")
             radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=False)
             if not state.get("quota_crc"):
                 upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=True)
@@ -448,7 +463,7 @@ def cmd_working(project: str = "AI", hold_sec: float = 3.0) -> None:
                 state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
                 my_seq = state["activity_seq"]
                 save_state(state)
-                log(f"开始任务 [{project}] -> 展示雷达 0x{radar_crc:04X} ({hold_sec}s)")
+                log(f"Agent [{tid[:8]}:{label}] 开始 -> 展示雷达 0x{radar_crc:04X} ({hold_sec}s)")
     except Exception as e:
         log(f"working 异常: {e}")
         return
@@ -503,17 +518,19 @@ def cmd_sleep_after(expected_seq: int, delay_sec: float = 120.0) -> None:
 def cmd_notify(
     project: str,
     status: str = "done",
+    task_id: str = "",
     hold_sec: float = 8.0,
     quota_sec: float = 8.0,
     idle_sec: float = 120.0,
 ) -> None:
     """
-    结束任务完整节奏：
+    结束任务完整节奏（按 Agent ID 独立追踪，优先显示 Agent 对话标题）：
     1) 展示卡通状态卡 (hold_sec)，后台并行拉取最新额度
     2) 展示最新双进度条额度页 (quota_sec)
-    3) 展示最新多任务状态雷达，并启动无操作 2 分钟真正硬件熄屏倒计时
+    3) 展示最新多 Agent 状态雷达，并启动无操作 2 分钟真正硬件熄屏倒计时
     """
-    clean_name = clean_project_name(project)
+    clean_name = resolve_agent_label(task_id, project)
+    tid = task_id or clean_name
     try:
         port = find_a210c_port()
     except FileNotFoundError:
@@ -521,8 +538,7 @@ def cmd_notify(
 
     init_state = load_state()
     if init_state.get("on_air_active"):
-        # 会议中只静默更新雷达状态，不打断 ON AIR 防打扰牌
-        update_task_list(init_state, clean_name, status)
+        update_task_list(init_state, tid, clean_name, status)
         init_state["turn_working_shown"] = False
         save_state(init_state)
         return
@@ -543,7 +559,7 @@ def cmd_notify(
             wake_screen(dev)
 
             state = load_state()
-            update_task_list(state, clean_name, status)
+            update_task_list(state, tid, clean_name, status)
             state["turn_working_shown"] = False
 
             # 1) 上传并展示卡通状态卡
@@ -556,7 +572,7 @@ def cmd_notify(
                 state["current_screen"] = "status"
                 state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
                 save_state(state)
-                log(f"阶段1: 显示 [{status}] {clean_name!r} 0x{card_crc:04X} ({hold_sec}s)")
+                log(f"阶段1: 显示 [{status}] {clean_name!r} (id={tid[:8]}) 0x{card_crc:04X} ({hold_sec}s)")
                 time.sleep(0.45)
 
             # 趁状态卡停留期间：更新最新雷达图 + 等待最新额度并更新额度图
@@ -585,7 +601,7 @@ def cmd_notify(
                 if quota_sec > 0.3:
                     time.sleep(quota_sec - 0.25)
 
-            # 3) 展示最新多任务状态雷达，并启动 2 分钟真正硬件熄屏倒计时
+            # 3) 展示最新多 Agent 状态雷达，并启动 2 分钟真正硬件熄屏倒计时
             state = load_state()
             if not state.get("on_air_active") and state.get("current_screen") != "working":
                 if radar_crc:
@@ -687,12 +703,24 @@ def _read_stdin_json() -> Dict[str, Any]:
         return {}
 
 
+def extract_task_id(payload: Dict[str, Any]) -> str:
+    return str(
+        payload.get("conversationId")
+        or payload.get("session_id")
+        or payload.get("thread-id")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or ""
+    ).strip()
+
+
 def cmd_hook_working() -> None:
     payload = _read_stdin_json()
     state = load_state()
-    if not state.get("turn_working_shown") and not state.get("on_air_active"):
+    tid = extract_task_id(payload)
+    active_working_ids = {t.get("id") for t in state.get("tasks", []) if t.get("status") == "working"}
+    if not state.get("on_air_active") and (tid not in active_working_ids if tid else not state.get("turn_working_shown")):
         proj = resolve_project_name(payload)
-        spawn_bg(["working", "--project", proj, "--hold", "3"])
+        spawn_bg(["working", "--project", proj, "--task-id", tid, "--hold", "3"])
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
@@ -700,7 +728,8 @@ def cmd_hook_working() -> None:
 def cmd_hook_waiting(hold_sec: float = 12.0, idle_sec: float = 120.0) -> None:
     payload = _read_stdin_json()
     proj = resolve_project_name(payload)
-    spawn_bg(["notify", "--project", proj, "--status", "waiting", "--hold", str(hold_sec), "--quota-sec", "6", "--idle", str(idle_sec)])
+    tid = extract_task_id(payload)
+    spawn_bg(["notify", "--project", proj, "--task-id", tid, "--status", "waiting", "--hold", str(hold_sec), "--quota-sec", "6", "--idle", str(idle_sec)])
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
@@ -732,7 +761,8 @@ def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 8.0, idle_sec: float
 
     if status:
         proj = resolve_project_name(payload)
-        spawn_bg(["notify", "--project", proj, "--status", status, "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
+        tid = extract_task_id(payload)
+        spawn_bg(["notify", "--project", proj, "--task-id", tid, "--status", status, "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
 
     sys.stdout.write("{}\n")
     sys.stdout.flush()
@@ -744,7 +774,8 @@ def cmd_hook_codex(json_arg: Optional[str], hold_sec: float = 8.0, idle_sec: flo
     except Exception:
         payload = {}
     proj = resolve_project_name(payload)
-    spawn_bg(["notify", "--project", proj, "--status", "done", "--hold", str(hold_sec), "--quota-sec", "8", "--idle", str(idle_sec)])
+    tid = extract_task_id(payload)
+    spawn_bg(["notify", "--project", proj, "--task-id", tid, "--status", "done", "--hold", str(hold_sec), "--quota-sec", "8", "--idle", str(idle_sec)])
 
 
 def main():
@@ -768,6 +799,7 @@ def main():
 
     p_wk = sub.add_parser("working", help="更新雷达为工作中并展示 3 秒后切回额度页")
     p_wk.add_argument("--project", default="AI")
+    p_wk.add_argument("--task-id", default="")
     p_wk.add_argument("--hold", type=float, default=3.0)
 
     p_sl = sub.add_parser("sleep-after", help="内部使用：无操作倒计时后真正硬件熄屏")
@@ -776,6 +808,7 @@ def main():
 
     p_n = sub.add_parser("notify", help="状态卡 -> 额度页 -> 雷达页 -> 2分钟硬件熄屏")
     p_n.add_argument("--project", required=True)
+    p_n.add_argument("--task-id", default="")
     p_n.add_argument("--status", choices=["done", "waiting", "pending", "error"], default="done")
     p_n.add_argument("--hold", type=float, default=8.0)
     p_n.add_argument("--quota-sec", type=float, default=8.0)
@@ -813,11 +846,11 @@ def main():
     elif args.cmd == "quota":
         cmd_quota(args.five_h, args.week, args.h_reset, args.w_reset, args.idle)
     elif args.cmd == "working":
-        cmd_working(args.project, args.hold)
+        cmd_working(args.project, args.task_id, args.hold)
     elif args.cmd == "sleep-after":
         cmd_sleep_after(args.seq, args.delay)
     elif args.cmd == "notify":
-        cmd_notify(args.project, args.status, args.hold, args.quota_sec, args.idle)
+        cmd_notify(args.project, args.status, args.task_id, args.hold, args.quota_sec, args.idle)
     elif args.cmd == "on-air":
         cmd_on_air(args.app, args.off, args.idle)
     elif args.cmd == "watch-meeting":
