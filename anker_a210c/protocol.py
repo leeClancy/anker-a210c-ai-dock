@@ -191,6 +191,12 @@ class A210CClient:
         self.write_all(bytes([0x02, 0x1F, 1 if enabled else 0]), drain=True)
         time.sleep(0.03)
 
+    def set_lock_screen_time(self, level: int) -> None:
+        """设置硬件息屏时间档位：0=30s, 1=1min, 2=5min, 3=10min, 4=30min, 5=3h"""
+        val = max(0, min(5, int(level)))
+        self.write_all(bytes([0x02, 0x11, val]), drain=True)
+        time.sleep(0.03)
+
     def set_brightness(self, level: int) -> None:
         val = max(10, min(100, int(level)))
         self.write_all(bytes([0x02, 0x12, val]), drain=True)

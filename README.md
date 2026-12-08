@@ -4,17 +4,20 @@
 原生直连 USB CDC 串口（**零第三方串口依赖**、**零后台常驻进程**），支持 **Antigravity / Claude Code / OpenAI Codex CLI / 任意自定义 AI**。
 
 <p align="center">
-  <img src="assets/preview_quota.jpg" width="180" alt="额度页" />
-  <img src="assets/preview_working.jpg" width="180" alt="正在工作中" />
-  <img src="assets/preview_done.jpg" width="180" alt="已完成" />
-  <img src="assets/preview_waiting.jpg" width="180" alt="等你决定" />
+  <img src="assets/preview_quota.jpg" width="140" alt="额度页" />
+  <img src="assets/preview_radar.jpg" width="140" alt="多任务雷达" />
+  <img src="assets/preview_done.jpg" width="140" alt="已完成" />
+  <img src="assets/preview_waiting.jpg" width="140" alt="等你决定" />
+  <img src="assets/preview_on_air.jpg" width="140" alt="会议中 ON AIR" />
 </p>
 
 ---
 
 ## ✨ 特性
 
-- **发消息亮起「正在工作中」**：开始执行瞬间 0ms 切到星环能量圆宝，显示 3 秒后自动切回额度页（同轮自动去重，零闪烁、零 Flash 磨损）。
+- **多任务状态雷达（AI Radar）**：自动追踪最近 4 个活跃 AI 项目状态灯（🔵 工作中 / 🟢 已完成 / 🟠 待推进 / 🔴 出错）：
+  - **开始任务** → 展示多任务雷达（3 秒）→ 自动切回双进度条额度页；
+  - **结束任务** → 展示卡通状态卡（8 秒，并行刷新额度）→ 展示双进度条额度页（8 秒）→ 切回多任务雷达。
 - **分状态居中画报提醒**：
   - 🟢 **已完成 (`done`)**：薄荷翠绿笑眼圆宝 + 超大项目名（自动去掉日期前缀）
   - 🟠 **等你决定 (`waiting`)**：琥珀金好奇圆宝 + `?` 气泡（提问/审批时自动亮屏提醒）
@@ -23,7 +26,8 @@
 - **双横向渐变进度条额度页**：
   - 专为 320×240 微型屏幕优化，大百分比 + 胶囊标 + 重置倒计时一眼可读；
   - 剩余额度 **低于 20%** 自动变安克告警橙（`#EB4F00`），左上角迷你圆宝表情同步变化。
-- **无操作 2 分钟自动息屏**：无系统常驻守护进程，2 分钟无新操作自动切纯黑画面 + 最低亮度息屏，下次发消息瞬间唤醒。
+- **会议中 `ON AIR` 防打扰状态牌**：支持飞书会议 / 腾讯会议 / Zoom，开会时一键或自动亮起红框 **`ON AIR · 飞书会议中`**。
+- **无操作 2 分钟真正硬件熄屏**：通过 `0x0211 00` + `0x021F 00` 触发 MCU 彻底关断 LCD 背光（零背光漏光、零常驻守护进程），下次发消息自动 `0x021F 01` 唤醒亮屏。
 
 ---
 

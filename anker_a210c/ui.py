@@ -442,3 +442,133 @@ def render_quota_card(
         draw_progress_bar(img, draw, 68, bar_y0, W - 68, bar_y1, pct, c_l, c_r)
 
     return encode_baseline_jpeg(img, quality=94)
+
+
+def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
+    """
+    多任务状态雷达（最多展示最近 4 个活跃 AI 项目状态，4 个指甲盖屏一眼扫清）：
+    tasks: [{"project": "安克拓展坞", "status": "working"|"done"|"waiting"|"pending"|"error", "updated_at": ...}, ...]
+    """
+    W, H = 1280, 960
+    BG = (0, 0, 0)
+    ANKER_CYAN = (46, 204, 255)
+    ANKER_GREEN = (0, 214, 143)
+    ANKER_AMBER = (255, 176, 32)
+    ANKER_RED = (235, 79, 0)
+    ANKER_DIVIDER = (26, 28, 32)
+    ROW_BG = (14, 16, 20)
+    TEXT_WHITE = (255, 255, 255)
+    TEXT_MUTED = (146, 152, 162)
+
+    STATUS_STYLE = {
+        "working": (ANKER_CYAN, (10, 56, 76), "工作中"),
+        "done": (ANKER_GREEN, (8, 52, 36), "已完成"),
+        "waiting": (ANKER_AMBER, (56, 38, 8), "等你定"),
+        "pending": (ANKER_AMBER, (56, 38, 8), "待推进"),
+        "error": (ANKER_RED, (58, 18, 6), "出错了"),
+    }
+
+    img = Image.new("RGB", (W, H), BG)
+    draw = ImageDraw.Draw(img)
+
+    # 顶栏：雷达小绿/青点 + RADAR + 右上角活跃数
+    running_cnt = sum(1 for t in tasks if t.get("status") == "working")
+    dot_col = ANKER_CYAN if running_cnt > 0 else ANKER_GREEN
+    draw.ellipse([68, 72, 112, 116], fill=dot_col)
+    draw.ellipse([56, 60, 124, 128], outline=(dot_col[0] // 4, dot_col[1] // 4, dot_col[2] // 4), width=6)
+
+    f_hdr = load_latin_font(56, bold=True)
+    draw.text((144, 62), "RADAR", font=f_hdr, fill=TEXT_WHITE)
+
+    summary = f"{running_cnt} RUN" if running_cnt > 0 else time.strftime("%H:%M")
+    f_meta = load_latin_font(46, bold=True if running_cnt > 0 else False)
+    sb = draw.textbbox((0, 0), summary, font=f_meta)
+    draw.text((W - 68 - (sb[2] - sb[0]) - sb[0], 94 - (sb[3] - sb[1]) / 2 - sb[1]), summary, font=f_meta, fill=(ANKER_CYAN if running_cnt > 0 else TEXT_MUTED))
+
+    draw.line([(68, 164), (W - 68, 164)], fill=ANKER_DIVIDER, width=4)
+
+    items = (tasks or [])[:4]
+    if not items:
+        draw_centered_text(draw, W // 2, 540, "暂无活跃任务", load_cjk_font(72), TEXT_MUTED)
+        return encode_baseline_jpeg(img, quality=94)
+
+    f_proj = load_cjk_font(68)
+    f_tag = load_cjk_font(48)
+
+    y_start = 204
+    row_h = 158
+    row_gap = 22
+
+    for idx, item in enumerate(items):
+        y0 = y_start + idx * (row_h + row_gap)
+        y1 = y0 + row_h
+        cy = (y0 + y1) // 2
+
+        st = str(item.get("status") or "done")
+        col, glow, label = STATUS_STYLE.get(st, STATUS_STYLE["done"])
+
+        # 极克制的深色圆角行底（运行中行带细青边框凸显）
+        outline = col if st == "working" else (28, 30, 36)
+        draw.rounded_rectangle([64, y0, W - 64, y1], radius=32, fill=ROW_BG, outline=outline, width=(5 if st == "working" else 3))
+
+        # 左侧状态光灯
+        lx = 128
+        draw.ellipse([lx - 30, cy - 30, lx + 30, cy + 30], fill=glow)
+        draw.ellipse([lx - 18, cy - 18, lx + 18, cy + 18], fill=col)
+
+        # 右侧状态词（固定右对齐）
+        tb = draw.textbbox((0, 0), label, font=f_tag)
+        tw = tb[2] - tb[0]
+        th = tb[3] - tb[1]
+        tag_x = W - 104 - tw
+        draw.text((tag_x - tb[0], cy - th / 2 - tb[1]), label, font=f_tag, fill=col)
+
+        # 中间超大清晰项目名（自动按可用宽度截断）
+        name = clean_project_name(str(item.get("project") or "AI"))
+        max_name_w = tag_x - 208
+        nb = draw.textbbox((0, 0), name, font=f_proj)
+        if (nb[2] - nb[0]) > max_name_w:
+            while len(name) > 2:
+                name = name[:-1]
+                cand = name + "…"
+                cb = draw.textbbox((0, 0), cand, font=f_proj)
+                if (cb[2] - cb[0]) <= max_name_w:
+                    name = cand
+                    break
+            nb = draw.textbbox((0, 0), name, font=f_proj)
+        draw.text((186 - nb[0], cy - (nb[3] - nb[1]) / 2 - nb[1]), name, font=f_proj, fill=TEXT_WHITE)
+
+    return encode_baseline_jpeg(img, quality=94)
+
+
+def render_on_air_card(app_name: str = "飞书会议") -> bytes:
+    """会议防打扰状态牌：ON AIR（支持飞书会议 / 腾讯会议 / Zoom）"""
+    W, H = 1280, 960
+    BG = (0, 0, 0)
+    RED = (235, 58, 42)
+    RED_GLOW = (68, 14, 12)
+    TEXT_WHITE = (255, 255, 255)
+    TEXT_MUTED = (255, 168, 158)
+
+    img = Image.new("RGB", (W, H), BG)
+    draw = ImageDraw.Draw(img)
+
+    # 整屏醒目红框暗红卡，远看一眼即知“请勿打扰”
+    draw.rounded_rectangle([52, 52, W - 52, H - 52], radius=64, fill=(32, 8, 8), outline=RED, width=10)
+
+    # 顶部居中发光录播红点 + ON AIR
+    f_onair = load_latin_font(132, bold=True)
+    ob = draw.textbbox((0, 0), "ON AIR", font=f_onair)
+    ow = ob[2] - ob[0]
+    total_w = 88 + 44 + ow
+    sx = (W - total_w) / 2
+    cy = 340
+    draw.ellipse([sx - 18, cy - 62, sx + 106, cy + 62], fill=RED_GLOW)
+    draw.ellipse([sx, cy - 44, sx + 88, cy + 44], fill=RED)
+    draw.text((sx + 132 - ob[0], cy - (ob[3] - ob[1]) / 2 - ob[1]), "ON AIR", font=f_onair, fill=TEXT_WHITE)
+
+    # 下半超大清晰中文提示
+    draw_centered_text(draw, W // 2, 628, f"{app_name}中", load_cjk_font(120), TEXT_WHITE)
+    draw_centered_text(draw, W // 2, 790, f"请勿打扰 · {time.strftime('%H:%M')}", load_cjk_font(50), TEXT_MUTED)
+
+    return encode_baseline_jpeg(img, quality=94)

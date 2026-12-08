@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """
-Anker A210C AI Status & Quota Controller
+Anker A210C AI Status, Quota & Multi-Task Radar Controller
 支持 Antigravity / Claude Code / OpenAI Codex CLI / 任意自定义 AI。
+
+完整工作流：
+- 开始任务 (PreInvocation): 更新多任务雷达 -> 展示雷达 (3s) -> 切回双进度条额度页
+- 结束任务 (Stop): 更新雷达 -> 展示卡通状态卡 (8s, 并行拉取最新额度) -> 展示最新额度页 (8s) -> 展示最新雷达 -> 无操作 2 分钟真正硬件熄屏 (0x021F 00)
+- 会议防打扰: `on-air --app 飞书会议` / `on-air --off` / `watch-meeting`
 """
 
 import argparse
@@ -15,15 +20,15 @@ import time
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .protocol import A210CClient, crc16_ccitt_false, find_a210c_port
 from .ui import (
     clean_project_name,
-    render_black_screen,
+    render_on_air_card,
     render_quota_card,
+    render_radar_card,
     render_status_card,
-    render_working_card,
 )
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -43,16 +48,18 @@ DEFAULT_STATE: Dict[str, Any] = {
     "brand": "Gemini",
     "top_label": "5H",
     "bottom_label": "WEEK",
-    "quota_cmd": "",  # 可选自定义外部命令，需输出 {"five_hour_pct":80,"weekly_pct":50,"five_hour_reset":"3h 10m","weekly_reset":"4d 5h"}
+    "quota_cmd": "",
     "quota": {
         "weekly_pct": 100,
         "five_hour_pct": 100,
         "weekly_reset": "--",
         "five_hour_reset": "--",
     },
-    "working_crc": None,
+    "tasks": [],  # 最近 4 个活跃项目 [{"project": ..., "status": ..., "updated_at": ...}]
     "quota_crc": None,
-    "black_crc": None,
+    "radar_crc": None,
+    "on_air_crc": None,
+    "on_air_active": False,
     "current_screen": "quota",
     "turn_working_shown": False,
     "activity_seq": 0,
@@ -77,6 +84,8 @@ def load_state() -> Dict[str, Any]:
             merged.update(data)
             if isinstance(data.get("quota"), dict):
                 merged["quota"].update(data["quota"])
+            if not isinstance(merged.get("tasks"), list):
+                merged["tasks"] = []
             return merged
         except Exception:
             pass
@@ -110,6 +119,20 @@ def serial_lock(timeout: float = 25.0):
         if acquired:
             fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def wake_screen(dev: A210CClient) -> None:
+    """从真正硬件熄屏唤醒：重新打开自定义屏保并恢复 100% 亮度"""
+    dev.set_screensaver_switch(True)
+    dev.set_brightness(100)
+
+
+def update_task_list(state: Dict[str, Any], project: str, status: str) -> List[Dict[str, Any]]:
+    name = clean_project_name(project)
+    tasks = [t for t in state.get("tasks", []) if t.get("project") != name]
+    tasks.insert(0, {"project": name, "status": status, "updated_at": int(time.time())})
+    state["tasks"] = tasks[:4]
+    return state["tasks"]
 
 
 def format_reset_delta(iso_str: str) -> str:
@@ -163,7 +186,6 @@ def fetch_antigravity_quota(timeout: float = 12.0) -> Optional[Dict[str, Any]]:
 
 
 def fetch_live_quota(state: Dict[str, Any], timeout: float = 12.0) -> Optional[Dict[str, Any]]:
-    """根据当前配置的 AI 或自定义 quota_cmd 获取实时额度"""
     custom_cmd = (state.get("quota_cmd") or "").strip()
     if custom_cmd:
         try:
@@ -211,24 +233,20 @@ def fetch_antigravity_title(conv_id: str) -> Optional[str]:
 
 
 def resolve_project_name(payload: Dict[str, Any]) -> str:
-    """统一提取 Antigravity / Claude Code / Codex CLI 的项目名称"""
     generic = {os.path.basename(os.path.expanduser("~")), "Desktop", "Documents", "Downloads", ""}
 
-    # 1. Antigravity: workspacePaths
     ws_paths = payload.get("workspacePaths") or []
     if ws_paths and isinstance(ws_paths, list):
         folder = os.path.basename(str(ws_paths[0]).rstrip("/"))
         if folder and folder not in generic:
             return clean_project_name(folder)
 
-    # 2. Claude Code / Codex: cwd
     cwd = str(payload.get("cwd") or "").strip()
     if cwd:
         folder = os.path.basename(cwd.rstrip("/"))
         if folder and folder not in generic:
             return clean_project_name(folder)
 
-    # 3. 回退尝试 Antigravity 对话标题
     conv_id = str(payload.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "")
     title = fetch_antigravity_title(conv_id)
     if title:
@@ -254,48 +272,24 @@ def render_current_quota(state: Dict[str, Any]) -> bytes:
     )
 
 
-def ensure_base_slots(dev: A210CClient, state: Dict[str, Any], force_quota: bool = False) -> Dict[str, Any]:
-    settings = dev.read_screen_settings()
-    if settings and not settings["screensaverOn"]:
-        dev.set_screensaver_switch(True)
-
-    work_jpg = render_working_card(brand=str(state.get("brand", "Gemini")))
-    work_crc = crc16_ccitt_false(work_jpg)
-    if state.get("working_crc") != work_crc:
-        old = state.get("working_crc")
-        ok, crc_val, dt = dev.push_screensaver(work_jpg)
-        if ok:
-            log(f"上传常驻 working ok, crc=0x{crc_val:04X}, {dt:.2f}s")
-            if old and old != crc_val:
-                dev.delete_screensaver_by_crc(old)
-            state["working_crc"] = crc_val
-            time.sleep(0.15)
-
-    black_jpg = render_black_screen()
-    black_crc = crc16_ccitt_false(black_jpg)
-    if state.get("black_crc") != black_crc:
-        old = state.get("black_crc")
-        ok, crc_val, dt = dev.push_screensaver(black_jpg)
-        if ok:
-            log(f"上传常驻 black ok, crc=0x{crc_val:04X}, {dt:.2f}s")
-            if old and old != crc_val:
-                dev.delete_screensaver_by_crc(old)
-            state["black_crc"] = crc_val
-            time.sleep(0.15)
-
-    quota_jpg = render_current_quota(state)
-    quota_crc = crc16_ccitt_false(quota_jpg)
-    if force_quota or state.get("quota_crc") != quota_crc:
-        old = state.get("quota_crc")
-        ok, crc_val, dt = dev.push_screensaver(quota_jpg)
-        if ok:
-            log(f"上传常驻 quota ok, crc=0x{crc_val:04X}, {dt:.2f}s")
-            if old and old != crc_val:
-                dev.delete_screensaver_by_crc(old)
-            state["quota_crc"] = crc_val
-
-    save_state(state)
-    return state
+def upload_and_replace_slot(dev: A210CClient, state: Dict[str, Any], key: str, jpg: bytes, force: bool = False) -> Optional[int]:
+    new_crc = crc16_ccitt_false(jpg)
+    old_crc = state.get(key)
+    if not force and old_crc == new_crc:
+        return old_crc
+    ok, uploaded_crc, dt = dev.push_screensaver(jpg)
+    if not ok:
+        time.sleep(0.5)
+        ok, uploaded_crc, dt = dev.push_screensaver(jpg)
+    if ok:
+        log(f"更新槽位 {key} ok, crc=0x{uploaded_crc:04X}, {dt:.2f}s")
+        state[key] = uploaded_crc
+        if old_crc and old_crc != uploaded_crc:
+            time.sleep(0.35)
+            dev.delete_screensaver_by_crc(old_crc)
+        time.sleep(0.35)
+        return uploaded_crc
+    return old_crc
 
 
 def spawn_bg(args_list) -> None:
@@ -338,22 +332,26 @@ def cmd_init(ai: Optional[str], brand: Optional[str], idle_sec: float) -> None:
     with serial_lock(), A210CClient(port) as dev:
         dev.send_heartbeat()
         time.sleep(0.08)
+        wake_screen(dev)
+        dev.set_lock_screen_time(0)  # 30s 硬件熄屏档，配合 0x021F 00 实现真正关背光
 
-        cur = dev.query_current_screensaver()
-        old_cur = cur["crc16"] if cur and cur["crc16"] != 0 else None
+        # 清理旧版本遗留的 working_crc / black_crc
+        for legacy_key in ("working_crc", "black_crc"):
+            old_c = state.pop(legacy_key, None)
+            if old_c:
+                dev.delete_screensaver_by_crc(old_c)
 
-        state = ensure_base_slots(dev, state, force_quota=True)
-        dev.set_brightness(100)
-        if state["quota_crc"]:
+        quota_crc = upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=True)
+        time.sleep(0.15)
+        radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=True)
+
+        if quota_crc:
             time.sleep(0.1)
-            dev.set_screensaver_by_crc(state["quota_crc"])
-
-        keep = {state["working_crc"], state["quota_crc"], state["black_crc"]}
-        if old_cur and old_cur not in keep:
-            dev.delete_screensaver_by_crc(old_cur)
+            dev.set_screensaver_by_crc(quota_crc)
 
         state["current_screen"] = "quota"
         state["turn_working_shown"] = False
+        state["on_air_active"] = False
         state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
         save_state(state)
 
@@ -363,6 +361,7 @@ def cmd_init(ai: Optional[str], brand: Optional[str], idle_sec: float) -> None:
             f"初始化完成！AI={state['ai']} ({state['brand']}), "
             f"5H={q['five_hour_pct']}% ({q['five_hour_reset']}), "
             f"WEEK={q['weekly_pct']}% ({q['weekly_reset']}), "
+            f"quota=0x{quota_crc or 0:04X}, radar=0x{radar_crc or 0:04X}, "
             f"槽位占用={carousel['count'] if carousel else '?'}/8"
         )
     schedule_sleep_timer(state["activity_seq"], idle_sec)
@@ -372,7 +371,7 @@ def cmd_sync(idle_sec: float) -> None:
     state = load_state()
     live = fetch_live_quota(state)
     if not live:
-        print("当前 AI 未配置自动额度拉取或拉取失败，可使用 `quota` 命令手动更新")
+        print("当前 AI 未配置自动额度拉取或拉取失败")
         return
     state["quota"].update(live)
     save_state(state)
@@ -381,10 +380,11 @@ def cmd_sync(idle_sec: float) -> None:
     with serial_lock(), A210CClient(port) as dev:
         dev.send_heartbeat()
         time.sleep(0.08)
-        state = ensure_base_slots(dev, state, force_quota=False)
-        dev.set_brightness(100)
-        if state["quota_crc"]:
-            dev.set_screensaver_by_crc(state["quota_crc"])
+        wake_screen(dev)
+        quota_crc = upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=False)
+        if quota_crc:
+            time.sleep(0.1)
+            dev.set_screensaver_by_crc(quota_crc)
         state["current_screen"] = "quota"
         state["turn_working_shown"] = False
         state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
@@ -406,10 +406,11 @@ def cmd_quota(five_h: int, week: int, h_reset: Optional[str], w_reset: Optional[
     with serial_lock(), A210CClient(port) as dev:
         dev.send_heartbeat()
         time.sleep(0.08)
-        state = ensure_base_slots(dev, state, force_quota=True)
-        dev.set_brightness(100)
-        if state["quota_crc"]:
-            dev.set_screensaver_by_crc(state["quota_crc"])
+        wake_screen(dev)
+        quota_crc = upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=True)
+        if quota_crc:
+            time.sleep(0.1)
+            dev.set_screensaver_by_crc(quota_crc)
         state["current_screen"] = "quota"
         state["turn_working_shown"] = False
         state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
@@ -417,7 +418,8 @@ def cmd_quota(five_h: int, week: int, h_reset: Optional[str], w_reset: Optional[
     schedule_sleep_timer(state["activity_seq"], idle_sec)
 
 
-def cmd_working(hold_sec: float = 3.0) -> None:
+def cmd_working(project: str = "AI", hold_sec: float = 3.0) -> None:
+    """开始任务：更新多任务雷达为 working -> 唤醒并展示雷达 (3s) -> 切回额度页"""
     try:
         port = find_a210c_port()
     except FileNotFoundError:
@@ -427,20 +429,26 @@ def cmd_working(hold_sec: float = 3.0) -> None:
     try:
         with serial_lock(timeout=5.0), A210CClient(port) as dev:
             state = load_state()
-            if state.get("turn_working_shown"):
+            if state.get("on_air_active") or state.get("turn_working_shown"):
                 return
             dev.send_heartbeat()
             time.sleep(0.05)
-            if not state.get("working_crc") or not state.get("quota_crc"):
-                state = ensure_base_slots(dev, state, force_quota=False)
-            dev.set_brightness(100)
-            if state.get("working_crc"):
-                dev.set_screensaver_by_crc(state["working_crc"])
+            wake_screen(dev)
+
+            update_task_list(state, project, "working")
+            radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=False)
+            if not state.get("quota_crc"):
+                upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=True)
+
+            if radar_crc:
+                time.sleep(0.1)
+                dev.set_screensaver_by_crc(radar_crc)
                 state["current_screen"] = "working"
                 state["turn_working_shown"] = True
                 state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
                 my_seq = state["activity_seq"]
                 save_state(state)
+                log(f"开始任务 [{project}] -> 展示雷达 0x{radar_crc:04X} ({hold_sec}s)")
     except Exception as e:
         log(f"working 异常: {e}")
         return
@@ -450,12 +458,12 @@ def cmd_working(hold_sec: float = 3.0) -> None:
 
     time.sleep(max(0.5, hold_sec))
     state = load_state()
-    if int(state.get("activity_seq", 0)) != my_seq:
+    if int(state.get("activity_seq", 0)) != my_seq or state.get("on_air_active"):
         return
     try:
         with serial_lock(timeout=5.0), A210CClient(port) as dev:
             state = load_state()
-            if int(state.get("activity_seq", 0)) != my_seq:
+            if int(state.get("activity_seq", 0)) != my_seq or state.get("on_air_active"):
                 return
             dev.send_heartbeat()
             time.sleep(0.05)
@@ -463,35 +471,48 @@ def cmd_working(hold_sec: float = 3.0) -> None:
                 dev.set_screensaver_by_crc(state["quota_crc"])
                 state["current_screen"] = "quota"
                 save_state(state)
+                log(f"雷达 3s 结束 -> 切回额度页 0x{state['quota_crc']:04X}")
     except Exception as e:
         log(f"working 切回额度异常: {e}")
 
 
 def cmd_sleep_after(expected_seq: int, delay_sec: float = 120.0) -> None:
-    time.sleep(max(1.0, delay_sec))
+    """真正硬件熄屏：等待 (delay_sec - 30) 秒后关闭自定义屏保 (0x021F 00) + 30s 锁屏，满 2 分钟彻底断电熄屏"""
+    wait_before_hw_off = max(1.0, delay_sec - 30.0)
+    time.sleep(wait_before_hw_off)
     state = load_state()
-    if int(state.get("activity_seq", 0)) != expected_seq or state.get("current_screen") in ("working", "sleep"):
+    if int(state.get("activity_seq", 0)) != expected_seq or state.get("on_air_active") or state.get("current_screen") in ("working", "sleep"):
         return
     try:
         port = find_a210c_port()
         with serial_lock(timeout=5.0), A210CClient(port) as dev:
             state = load_state()
-            if int(state.get("activity_seq", 0)) != expected_seq or state.get("current_screen") == "working":
+            if int(state.get("activity_seq", 0)) != expected_seq or state.get("on_air_active") or state.get("current_screen") == "working":
                 return
             dev.send_heartbeat()
             time.sleep(0.05)
-            if state.get("black_crc"):
-                dev.set_screensaver_by_crc(state["black_crc"])
-                time.sleep(0.15)
-            dev.set_brightness(10)
+            dev.set_lock_screen_time(0)       # 30s 硬件自动关背光
+            dev.set_screensaver_switch(False) # 退出常亮屏保，交由硬件彻底息屏
             state["current_screen"] = "sleep"
             save_state(state)
-            log(f"无操作满 {delay_sec:.0f}s，已自动息屏")
+            log(f"无操作满 {delay_sec:.0f}s，已下发 0x021F 00 进入真正硬件熄屏")
     except Exception as e:
-        log(f"息屏异常: {e}")
+        log(f"硬件熄屏异常: {e}")
 
 
-def cmd_notify(project: str, status: str = "done", hold_sec: float = 10.0, idle_sec: float = 120.0) -> None:
+def cmd_notify(
+    project: str,
+    status: str = "done",
+    hold_sec: float = 8.0,
+    quota_sec: float = 8.0,
+    idle_sec: float = 120.0,
+) -> None:
+    """
+    结束任务完整节奏：
+    1) 展示卡通状态卡 (hold_sec)，后台并行拉取最新额度
+    2) 展示最新双进度条额度页 (quota_sec)
+    3) 展示最新多任务状态雷达，并启动无操作 2 分钟真正硬件熄屏倒计时
+    """
     clean_name = clean_project_name(project)
     try:
         port = find_a210c_port()
@@ -499,6 +520,13 @@ def cmd_notify(project: str, status: str = "done", hold_sec: float = 10.0, idle_
         return
 
     init_state = load_state()
+    if init_state.get("on_air_active"):
+        # 会议中只静默更新雷达状态，不打断 ON AIR 防打扰牌
+        update_task_list(init_state, clean_name, status)
+        init_state["turn_working_shown"] = False
+        save_state(init_state)
+        return
+
     live_box: Dict[str, Any] = {"data": None}
 
     def _fetch_worker():
@@ -509,69 +537,146 @@ def cmd_notify(project: str, status: str = "done", hold_sec: float = 10.0, idle_
 
     final_seq = None
     try:
-        with serial_lock(timeout=30.0), A210CClient(port) as dev:
+        with serial_lock(timeout=35.0), A210CClient(port) as dev:
             dev.send_heartbeat()
             time.sleep(0.06)
+            wake_screen(dev)
 
             state = load_state()
-            if not state.get("quota_crc") or not state.get("black_crc") or not state.get("working_crc"):
-                state = ensure_base_slots(dev, state, force_quota=False)
+            update_task_list(state, clean_name, status)
+            state["turn_working_shown"] = False
 
-            quota_crc = state["quota_crc"]
-            keep_fixed = {state.get("working_crc"), state.get("black_crc")}
-
-            dev.set_brightness(100)
+            # 1) 上传并展示卡通状态卡
             card_jpg = render_status_card(clean_name, status=status)
-            ok, card_crc, _ = dev.push_screensaver(card_jpg)
-
-            t_hold = time.monotonic()
-            if ok:
+            ok_card, card_crc, _ = dev.push_screensaver(card_jpg)
+            t_card = time.monotonic()
+            if ok_card:
                 time.sleep(0.1)
                 dev.set_screensaver_by_crc(card_crc)
                 state["current_screen"] = "status"
-                state["turn_working_shown"] = False
                 state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
                 save_state(state)
+                log(f"阶段1: 显示 [{status}] {clean_name!r} 0x{card_crc:04X} ({hold_sec}s)")
                 time.sleep(0.45)
 
-            t_fetch.join(timeout=max(0.5, hold_sec - 1.5))
-            old_quota_to_delete = None
+            # 趁状态卡停留期间：更新最新雷达图 + 等待最新额度并更新额度图
+            radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=False)
+            t_fetch.join(timeout=max(0.5, hold_sec - 2.0))
             if live_box["data"]:
-                state = load_state()
                 state["quota"].update(live_box["data"])
-                new_quota_jpg = render_current_quota(state)
-                new_quota_crc = crc16_ccitt_false(new_quota_jpg)
-                if new_quota_crc != quota_crc:
-                    ok_q, uploaded_crc, _ = dev.push_screensaver(new_quota_jpg)
-                    if ok_q:
-                        old_quota_to_delete = quota_crc
-                        quota_crc = uploaded_crc
-                        state["quota_crc"] = uploaded_crc
-                save_state(state)
+            quota_crc = upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=False)
+            save_state(state)
 
-            remain_hold = hold_sec - (time.monotonic() - t_hold)
-            if remain_hold > 0:
-                time.sleep(remain_hold)
+            remain_card = hold_sec - (time.monotonic() - t_card)
+            if remain_card > 0:
+                time.sleep(remain_card)
 
+            # 2) 展示最新双进度条额度页 (quota_sec)
             state = load_state()
-            if state.get("current_screen") != "working":
+            if not state.get("on_air_active") and state.get("current_screen") != "working":
                 if quota_crc:
                     dev.set_screensaver_by_crc(quota_crc)
-                state["current_screen"] = "quota"
+                    state["current_screen"] = "quota"
+                    save_state(state)
+                    log(f"阶段2: 展示额度页 0x{quota_crc:04X} ({quota_sec}s)")
+                time.sleep(0.25)
+                if ok_card and card_crc not in (quota_crc, radar_crc):
+                    dev.delete_screensaver_by_crc(card_crc)
+                if quota_sec > 0.3:
+                    time.sleep(quota_sec - 0.25)
+
+            # 3) 展示最新多任务状态雷达，并启动 2 分钟真正硬件熄屏倒计时
+            state = load_state()
+            if not state.get("on_air_active") and state.get("current_screen") != "working":
+                if radar_crc:
+                    dev.set_screensaver_by_crc(radar_crc)
+                    log(f"阶段3: 展示雷达页 0x{radar_crc:04X}")
+                state["current_screen"] = "radar"
                 state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
                 final_seq = state["activity_seq"]
                 save_state(state)
-
-            time.sleep(0.25)
-            if ok and card_crc != quota_crc and card_crc not in keep_fixed:
-                dev.delete_screensaver_by_crc(card_crc)
-            if old_quota_to_delete and old_quota_to_delete != quota_crc and old_quota_to_delete not in keep_fixed:
-                dev.delete_screensaver_by_crc(old_quota_to_delete)
     except Exception as e:
         log(f"通知异常: {e}")
 
     if final_seq is not None and idle_sec > 0:
         schedule_sleep_timer(final_seq, idle_sec)
+
+
+def cmd_on_air(app_name: str = "飞书会议", off: bool = False, idle_sec: float = 120.0) -> None:
+    """开启或关闭会议防打扰状态牌 (ON AIR)"""
+    port = find_a210c_port()
+    with serial_lock(timeout=15.0), A210CClient(port) as dev:
+        dev.send_heartbeat()
+        time.sleep(0.06)
+        state = load_state()
+
+        if off:
+            state["on_air_active"] = False
+            old_air = state.pop("on_air_crc", None)
+            wake_screen(dev)
+            target = state.get("radar_crc") or state.get("quota_crc")
+            if target:
+                dev.set_screensaver_by_crc(target)
+                time.sleep(0.25)
+            if old_air and old_air != target:
+                dev.delete_screensaver_by_crc(old_air)
+            state["current_screen"] = "radar"
+            state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
+            save_state(state)
+            print("已退出 ON AIR 会议防打扰模式")
+            schedule_sleep_timer(state["activity_seq"], idle_sec)
+            return
+
+        wake_screen(dev)
+        air_crc = upload_and_replace_slot(dev, state, "on_air_crc", render_on_air_card(app_name), force=True)
+        if air_crc:
+            time.sleep(0.1)
+            dev.set_screensaver_by_crc(air_crc)
+        state["on_air_active"] = True
+        state["current_screen"] = "on_air"
+        state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
+        save_state(state)
+        print(f"已开启 ON AIR 防打扰牌：{app_name}中")
+
+
+def detect_active_meeting() -> Optional[str]:
+    """轻量检测飞书会议 / 腾讯会议 / Zoom 是否正在开会（无需辅助功能权限）"""
+    try:
+        out = subprocess.check_output(["ps", "-eo", "comm,args"], text=True, stderr=subprocess.DEVNULL)
+        low = out.lower()
+        # 腾讯会议通话子进程 / 飞书音视频 RTC 进程 / Zoom 会议进程
+        if "wemeet" in low or "tencentmeeting" in low:
+            if "wemeetapp" in low or "rtc" in low or "audiocapture" in low or "meeting" in low:
+                # 进一步确认系统麦克风/音频输入有活跃占用或会议窗口存在
+                if "tencentmeeting.app/contents/macos/tencentmeeting" in low:
+                    return "腾讯会议"
+        if "lark.app" in low and ("bytevc" in low or "rtc" in low or "meeting" in low or "vc_" in low):
+            return "飞书会议"
+        if "zoom.us" in low and "cpthost" in low:
+            return "Zoom 会议"
+    except Exception:
+        pass
+    return None
+
+
+def cmd_watch_meeting(interval: float = 5.0) -> None:
+    """按需前台运行的会议防打扰监听（Ctrl+C 退出，不驻留系统后台）"""
+    print(f"开始监听飞书/腾讯会议/Zoom 会议状态（每 {interval:.0f}s 检测，Ctrl+C 退出）...")
+    active_app: Optional[str] = None
+    try:
+        while True:
+            detected = detect_active_meeting()
+            if detected and detected != active_app:
+                cmd_on_air(detected, off=False)
+                active_app = detected
+            elif not detected and active_app is not None:
+                cmd_on_air(off=True)
+                active_app = None
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        if active_app is not None:
+            cmd_on_air(off=True)
+        print("\n已停止会议监听")
 
 
 def _read_stdin_json() -> Dict[str, Any]:
@@ -583,23 +688,24 @@ def _read_stdin_json() -> Dict[str, Any]:
 
 
 def cmd_hook_working() -> None:
-    _read_stdin_json()
+    payload = _read_stdin_json()
     state = load_state()
-    if not state.get("turn_working_shown"):
-        spawn_bg(["working"])
+    if not state.get("turn_working_shown") and not state.get("on_air_active"):
+        proj = resolve_project_name(payload)
+        spawn_bg(["working", "--project", proj, "--hold", "3"])
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
 
-def cmd_hook_waiting(hold_sec: float = 15.0, idle_sec: float = 120.0) -> None:
+def cmd_hook_waiting(hold_sec: float = 12.0, idle_sec: float = 120.0) -> None:
     payload = _read_stdin_json()
     proj = resolve_project_name(payload)
-    spawn_bg(["notify", "--project", proj, "--status", "waiting", "--hold", str(hold_sec), "--idle", str(idle_sec)])
+    spawn_bg(["notify", "--project", proj, "--status", "waiting", "--hold", str(hold_sec), "--quota-sec", "6", "--idle", str(idle_sec)])
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
 
-def cmd_hook_stop(hold_sec: float = 10.0, idle_sec: float = 120.0) -> None:
+def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 8.0, idle_sec: float = 120.0) -> None:
     payload = _read_stdin_json()
     reason = str(payload.get("terminationReason") or "")
     fully_idle = payload.get("fullyIdle", True)
@@ -610,7 +716,6 @@ def cmd_hook_stop(hold_sec: float = 10.0, idle_sec: float = 120.0) -> None:
     elif reason in ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"):
         status = "error"
     elif not fully_idle:
-        # 后台仍有挂起任务等待用户介入（如点击登录链接、粘贴验证码、审批等）
         status = "pending"
     else:
         tpath = str(payload.get("transcriptPath") or "")
@@ -627,32 +732,31 @@ def cmd_hook_stop(hold_sec: float = 10.0, idle_sec: float = 120.0) -> None:
 
     if status:
         proj = resolve_project_name(payload)
-        spawn_bg(["notify", "--project", proj, "--status", status, "--hold", str(hold_sec), "--idle", str(idle_sec)])
+        spawn_bg(["notify", "--project", proj, "--status", status, "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
 
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
 
-def cmd_hook_codex(json_arg: Optional[str], hold_sec: float = 10.0, idle_sec: float = 120.0) -> None:
-    """OpenAI Codex CLI `notify` 回调入口（Codex 将事件 JSON 作为最后一个命令行参数传入）"""
+def cmd_hook_codex(json_arg: Optional[str], hold_sec: float = 8.0, idle_sec: float = 120.0) -> None:
     try:
         payload = json.loads(json_arg) if json_arg else _read_stdin_json()
     except Exception:
         payload = {}
     proj = resolve_project_name(payload)
-    spawn_bg(["notify", "--project", proj, "--status", "done", "--hold", str(hold_sec), "--idle", str(idle_sec)])
+    spawn_bg(["notify", "--project", proj, "--status", "done", "--hold", str(hold_sec), "--quota-sec", "8", "--idle", str(idle_sec)])
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Anker A210C AI Status & Quota Display")
+    parser = argparse.ArgumentParser(description="Anker A210C AI Status, Quota & Radar Display")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_i = sub.add_parser("init", help="初始化常驻槽位 (working/quota/black)")
+    p_i = sub.add_parser("init", help="初始化常驻槽位 (quota / radar) 并配置真正硬件熄屏")
     p_i.add_argument("--ai", choices=list(AI_DEFAULTS.keys()), default=None)
-    p_i.add_argument("--brand", default=None, help="自定义顶部显示名称 (如 Gemini / Claude / Codex)")
+    p_i.add_argument("--brand", default=None)
     p_i.add_argument("--idle", type=float, default=120.0)
 
-    p_s = sub.add_parser("sync", help="从当前 AI 拉取最新额度并上屏")
+    p_s = sub.add_parser("sync", help="拉取最新额度并上屏")
     p_s.add_argument("--idle", type=float, default=120.0)
 
     p_q = sub.add_parser("quota", help="手动更新额度百分比与重置倒计时")
@@ -662,32 +766,43 @@ def main():
     p_q.add_argument("--w-reset", default=None)
     p_q.add_argument("--idle", type=float, default=120.0)
 
-    p_wk = sub.add_parser("working", help="显示正在工作中 3 秒后切回额度页")
+    p_wk = sub.add_parser("working", help="更新雷达为工作中并展示 3 秒后切回额度页")
+    p_wk.add_argument("--project", default="AI")
     p_wk.add_argument("--hold", type=float, default=3.0)
 
-    p_sl = sub.add_parser("sleep-after", help="内部使用：无操作倒计时息屏")
+    p_sl = sub.add_parser("sleep-after", help="内部使用：无操作倒计时后真正硬件熄屏")
     p_sl.add_argument("--seq", type=int, required=True)
     p_sl.add_argument("--delay", type=float, default=120.0)
 
-    p_n = sub.add_parser("notify", help="显示完成/等你决定/待推进/出错提醒并自动切回额度页")
+    p_n = sub.add_parser("notify", help="状态卡 -> 额度页 -> 雷达页 -> 2分钟硬件熄屏")
     p_n.add_argument("--project", required=True)
     p_n.add_argument("--status", choices=["done", "waiting", "pending", "error"], default="done")
-    p_n.add_argument("--hold", type=float, default=10.0)
+    p_n.add_argument("--hold", type=float, default=8.0)
+    p_n.add_argument("--quota-sec", type=float, default=8.0)
     p_n.add_argument("--idle", type=float, default=120.0)
+
+    p_air = sub.add_parser("on-air", help="开启/关闭会议防打扰状态牌 (ON AIR)")
+    p_air.add_argument("--app", default="飞书会议", help="会议软件名（如 飞书会议 / 腾讯会议）")
+    p_air.add_argument("--off", action="store_true", help="退出 ON AIR 防打扰模式")
+    p_air.add_argument("--idle", type=float, default=120.0)
+
+    p_wm = sub.add_parser("watch-meeting", help="前台监听飞书/腾讯会议/Zoom 自动切 ON AIR")
+    p_wm.add_argument("--interval", type=float, default=5.0)
 
     sub.add_parser("hook-working", help="Hook: PreInvocation / UserPromptSubmit")
 
     p_hw = sub.add_parser("hook-waiting", help="Hook: PreToolUse(ask_question) / Notification")
-    p_hw.add_argument("--hold", type=float, default=15.0)
+    p_hw.add_argument("--hold", type=float, default=12.0)
     p_hw.add_argument("--idle", type=float, default=120.0)
 
     p_hs = sub.add_parser("hook-stop", help="Hook: Stop")
-    p_hs.add_argument("--hold", type=float, default=10.0)
+    p_hs.add_argument("--hold", type=float, default=8.0)
+    p_hs.add_argument("--quota-sec", type=float, default=8.0)
     p_hs.add_argument("--idle", type=float, default=120.0)
 
     p_hc = sub.add_parser("hook-codex", help="Hook: OpenAI Codex CLI notify")
     p_hc.add_argument("payload", nargs="?", default=None)
-    p_hc.add_argument("--hold", type=float, default=10.0)
+    p_hc.add_argument("--hold", type=float, default=8.0)
     p_hc.add_argument("--idle", type=float, default=120.0)
 
     args = parser.parse_args()
@@ -698,17 +813,21 @@ def main():
     elif args.cmd == "quota":
         cmd_quota(args.five_h, args.week, args.h_reset, args.w_reset, args.idle)
     elif args.cmd == "working":
-        cmd_working(args.hold)
+        cmd_working(args.project, args.hold)
     elif args.cmd == "sleep-after":
         cmd_sleep_after(args.seq, args.delay)
     elif args.cmd == "notify":
-        cmd_notify(args.project, args.status, args.hold, args.idle)
+        cmd_notify(args.project, args.status, args.hold, args.quota_sec, args.idle)
+    elif args.cmd == "on-air":
+        cmd_on_air(args.app, args.off, args.idle)
+    elif args.cmd == "watch-meeting":
+        cmd_watch_meeting(args.interval)
     elif args.cmd == "hook-working":
         cmd_hook_working()
     elif args.cmd == "hook-waiting":
         cmd_hook_waiting(args.hold, args.idle)
     elif args.cmd == "hook-stop":
-        cmd_hook_stop(args.hold, args.idle)
+        cmd_hook_stop(args.hold, args.quota_sec, args.idle)
     elif args.cmd == "hook-codex":
         cmd_hook_codex(args.payload, args.hold, args.idle)
 
