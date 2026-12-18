@@ -736,10 +736,71 @@ def extract_task_id(payload: Dict[str, Any]) -> str:
     ).strip()
 
 
+def is_subagent(conv_id: str) -> bool:
+    """判断给定 conversationId 是否为子代理 / Swarm worker（只对顶层主对话发通知，避免子代理刷屏误报）"""
+    if not conv_id:
+        return False
+
+    db_path = os.path.expanduser("~/.gemini/antigravity/conversation_summaries.db")
+    if os.path.exists(db_path):
+        try:
+            import sqlite3
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            try:
+                row = con.execute(
+                    "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?",
+                    (conv_id,),
+                ).fetchone()
+                if row is not None:
+                    parent_id, depth = row[0] or "", int(row[1] or 0)
+                    return bool(parent_id.strip()) or depth > 0
+                prow = con.execute(
+                    "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?",
+                    (conv_id,),
+                ).fetchone()
+                if prow and prow[0]:
+                    return True
+            finally:
+                con.close()
+        except Exception:
+            pass
+
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if addr and csrf:
+        try:
+            req = urllib.request.Request(
+                f"http://{addr}/product.v1.ConversationService/GetConversation",
+                data=json.dumps({"conversationId": conv_id}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+            conv = obj.get("conversation", obj)
+            meta = conv.get("metadata", {})
+            root_id = str(meta.get("rootConversationId") or "").strip()
+            parent_id = str(meta.get("parentConversationId") or "").strip()
+            if parent_id or (root_id and root_id != conv_id):
+                return True
+        except Exception:
+            pass
+
+    return False
+
+
 def cmd_hook_working() -> None:
     payload = _read_stdin_json()
-    state = load_state()
     tid = extract_task_id(payload)
+    if is_subagent(tid):
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+        return
+    state = load_state()
     active_working_ids = {t.get("id") for t in state.get("tasks", []) if t.get("status") == "working"}
     if not state.get("on_air_active") and (tid not in active_working_ids if tid else not state.get("turn_working_shown")):
         proj = resolve_project_name(payload)
@@ -750,8 +811,12 @@ def cmd_hook_working() -> None:
 
 def cmd_hook_waiting(hold_sec: float = 12.0, idle_sec: float = 120.0) -> None:
     payload = _read_stdin_json()
-    proj = resolve_project_name(payload)
     tid = extract_task_id(payload)
+    if is_subagent(tid):
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+        return
+    proj = resolve_project_name(payload)
     spawn_bg(["notify", "--project", proj, "--task-id", tid, "--status", "waiting", "--hold", str(hold_sec), "--quota-sec", "6", "--idle", str(idle_sec)])
     sys.stdout.write("{}\n")
     sys.stdout.flush()
@@ -759,6 +824,11 @@ def cmd_hook_waiting(hold_sec: float = 12.0, idle_sec: float = 120.0) -> None:
 
 def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 8.0, idle_sec: float = 120.0) -> None:
     payload = _read_stdin_json()
+    tid = extract_task_id(payload)
+    if is_subagent(tid):
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+        return
     reason = str(payload.get("terminationReason") or "")
     fully_idle = payload.get("fullyIdle", True)
 
@@ -784,7 +854,6 @@ def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 8.0, idle_sec: float
 
     if status:
         proj = resolve_project_name(payload)
-        tid = extract_task_id(payload)
         spawn_bg(["notify", "--project", proj, "--task-id", tid, "--status", status, "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
 
     sys.stdout.write("{}\n")
