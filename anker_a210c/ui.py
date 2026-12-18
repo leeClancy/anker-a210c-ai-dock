@@ -377,14 +377,23 @@ def render_quota_card(
     weekly_reset: str = "4d 14h",
     top_label: str = "5H",
     bottom_label: str = "WEEK",
+    accent_theme: str = "anker",
 ) -> bytes:
-    """安克风双横向渐变进度条额度页（低于 20% 自动变安克告警橙 #EB4F00）"""
+    """
+    安克风双横向渐变进度条额度页（低于 20% 自动变安克告警橙 #EB4F00）
+    - accent_theme="anker": 默认 Gemini 配色（5H 翠绿 / WEEK 安克青）
+    - accent_theme="codex": Codex (ChatGPT) 配色（5H 翡翠青 / WEEK 星云紫）
+    """
     W, H = 1280, 960
     BG = (0, 0, 0)
     ANKER_CYAN = (0, 169, 224)
     ANKER_CYAN_HI = (64, 212, 255)
     ANKER_GREEN = (0, 200, 134)
     ANKER_GREEN_HI = (64, 236, 174)
+    CODEX_PURPLE = (132, 114, 255)
+    CODEX_PURPLE_HI = (176, 162, 255)
+    CODEX_TEAL = (16, 185, 160)
+    CODEX_TEAL_HI = (72, 228, 202)
     ANKER_WARN = (235, 79, 0)
     ANKER_WARN_HI = (255, 136, 72)
     ANKER_DIVIDER = (26, 28, 32)
@@ -414,9 +423,16 @@ def render_quota_card(
             return ANKER_WARN, ANKER_WARN_HI
         return c_l, c_r
 
+    if accent_theme == "codex":
+        top_pair = (CODEX_TEAL, CODEX_TEAL_HI)
+        bot_pair = (CODEX_PURPLE, CODEX_PURPLE_HI)
+    else:
+        top_pair = (ANKER_GREEN, ANKER_GREEN_HI)
+        bot_pair = (ANKER_CYAN, ANKER_CYAN_HI)
+
     rows = [
-        (246, five_hour_pct, top_label, five_hour_reset, *bar_colors(five_hour_pct, ANKER_GREEN, ANKER_GREEN_HI)),
-        (600, weekly_pct, bottom_label, weekly_reset, *bar_colors(weekly_pct, ANKER_CYAN, ANKER_CYAN_HI)),
+        (246, five_hour_pct, top_label, five_hour_reset, *bar_colors(five_hour_pct, *top_pair)),
+        (600, weekly_pct, bottom_label, weekly_reset, *bar_colors(weekly_pct, *bot_pair)),
     ]
 
     for y_top, pct, label, reset_str, c_l, c_r in rows:
@@ -517,11 +533,13 @@ def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
             draw.line([(68, ly), (W - 68, ly)], fill=ROW_LINE, width=3)
 
         st = str(item.get("status") or "done")
+        src = str(item.get("source") or "")
         c_l, c_r, label = STATUS_STYLE.get(st, STATUS_STYLE["done"])
 
-        # 左侧状态光点
+        # 左侧状态光点（codex 来源外圈带淡紫微光区分，不挤占文字空间）
         lx = 96
-        draw.ellipse([lx - 26, cy - 26, lx + 26, cy + 26], fill=(c_l[0] // 5, c_l[1] // 5, c_l[2] // 5))
+        halo_col = (56, 44, 118) if src == "codex" else (c_l[0] // 5, c_l[1] // 5, c_l[2] // 5)
+        draw.ellipse([lx - 28, cy - 28, lx + 28, cy + 28], fill=halo_col)
         draw.ellipse([lx - 15, cy - 15, lx + 15, cy + 15], fill=c_r)
 
         # 右侧安克风圆角胶囊（与额度页 5H / WEEK 胶囊完全同款！）

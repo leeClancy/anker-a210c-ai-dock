@@ -4,11 +4,12 @@
 原生直连 USB CDC 串口（**零第三方串口依赖**、**零后台常驻进程**），支持 **Antigravity / Claude Code / OpenAI Codex CLI / 任意自定义 AI**。
 
 <p align="center">
-  <img src="assets/preview_quota.jpg" width="140" alt="额度页" />
-  <img src="assets/preview_radar.jpg" width="140" alt="多任务雷达" />
-  <img src="assets/preview_done.jpg" width="140" alt="已完成" />
-  <img src="assets/preview_waiting.jpg" width="140" alt="等你决定" />
-  <img src="assets/preview_on_air.jpg" width="140" alt="会议中 ON AIR" />
+  <img src="assets/preview_quota.jpg" width="130" alt="Gemini 额度页" />
+  <img src="assets/preview_quota_codex.jpg" width="130" alt="Codex 额度页" />
+  <img src="assets/preview_radar.jpg" width="130" alt="多任务雷达" />
+  <img src="assets/preview_done.jpg" width="130" alt="已完成" />
+  <img src="assets/preview_waiting.jpg" width="130" alt="等你决定" />
+  <img src="assets/preview_on_air.jpg" width="130" alt="会议中 ON AIR" />
 </p>
 
 ---
@@ -23,9 +24,10 @@
   - 🟠 **等你决定 (`waiting`)**：琥珀金好奇圆宝 + `?` 气泡（提问/审批时自动亮屏提醒）
   - 🟠 **待推进 (`pending`)**：琥珀金圆宝 + `…` 气泡（后台任务挂起等你点链接授权/填验证码/手动推进时亮屏提醒）
   - 🔴 **出错了 (`error`)**：珊瑚红 `× ×` 圆宝 + `!` 警示
-- **双横向渐变进度条额度页**：
-  - 专为 320×240 微型屏幕优化，大百分比 + 胶囊标 + 重置倒计时一眼可读；
-  - 剩余额度 **低于 20%** 自动变安克告警橙（`#EB4F00`），左上角迷你圆宝表情同步变化。
+- **双平台两页轮切（支持 Antigravity + Codex 实时额度）**：
+  - **Antigravity (Gemini)**：通过官方 `agy usage --json` 自动获取 5H / Weekly 额度与重置时间；
+  - **OpenAI Codex (ChatGPT)**：纯本地只读解析 `~/.codex/sessions/**/*.jsonl` 中的 `rate_limits` 与 `session_index.jsonl`（**零凭证、零网络**）；
+  - 启用 `--providers antigravity,codex` 后，任务结束会自动依次轮切「状态卡 → 触发方额度页 (6s) → 另一平台额度页 (6s) → 统一多 AI 雷达页」，剩余额度 **低于 20%** 自动变安克告警橙（`#EB4F00`）。
 - **会议中 `ON AIR` 防打扰状态牌**：支持飞书会议 / 腾讯会议 / Zoom，开会时一键或自动亮起红框 **`ON AIR · 飞书会议中`**。
 - **无操作 2 分钟真正硬件熄屏**：通过 `0x0211 00` + `0x021F 00` 触发 MCU 彻底关断 LCD 背光（零背光漏光、零常驻守护进程），下次发消息自动 `0x021F 01` 唤醒亮屏。
 
@@ -49,9 +51,9 @@
    python3 -m pip install -r requirements.txt
    ```
 3. **判断当前运行的 AI 环境并运行一键安装脚本**：
-   - 如果你是 **Google Antigravity**：
+   - 如果你是 **Google Antigravity**（可同时开启 Codex 双平台额度轮切）：
      ```bash
-     python3 setup_ai.py --ai antigravity
+     python3 setup_ai.py --ai antigravity --providers antigravity,codex
      ```
      *(若需自动读取实时额度，可顺手安装官方 `agy` CLI：`curl -fsSL https://antigravity.google/cli/install.sh | bash`，之后每次任务完成都会自动通过 `agy usage --json` 刷新额度)*
    - 如果你是 **Claude Code**：

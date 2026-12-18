@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Anker A210C AI Status, Quota & Multi-Task Radar Controller
-支持 Antigravity / Claude Code / OpenAI Codex CLI / 任意自定义 AI。
+Anker A210C AI Status, Multi-Provider Quota & Radar Controller
+支持 Antigravity (Gemini) + OpenAI Codex (ChatGPT) + Claude Code + 任意自定义 AI。
 
-完整工作流：
-- 开始任务 (PreInvocation): 更新多任务雷达 -> 展示雷达 (3s) -> 切回双进度条额度页
-- 结束任务 (Stop): 更新雷达 -> 展示卡通状态卡 (8s, 并行拉取最新额度) -> 展示最新额度页 (8s) -> 展示最新雷达 -> 无操作 2 分钟真正硬件熄屏 (0x021F 00)
-- 会议防打扰: `on-air --app 飞书会议` / `on-air --off` / `watch-meeting`
+方案 A（双平台两页轮切）：
+- 开始任务 (PreInvocation): 更新多 AI 雷达 -> 展示雷达 (3s) -> 切回主额度页
+- 结束任务 (Stop / Codex notify):
+    1) 展示卡通状态卡 (hold_sec, 默认 8s)，后台并行拉取各启用平台最新额度
+    2) 依次轮切各启用平台额度页 (先展示触发本次任务的 AI 额度页，再展示其余平台额度页，每页 quota_sec, 默认 6s)
+    3) 展示统一多 AI 状态雷达，并启动无操作 2 分钟真正硬件熄屏倒计时 (0x0211 00 + 0x021F 00)
 """
 
 import argparse
 import fcntl
+import glob
 import json
 import os
 import subprocess
@@ -37,10 +40,10 @@ LOG_PATH = os.path.join(REPO_DIR, "dock.log")
 LOCK_PATH = "/tmp/anker_a210c_ai_dock.lock"
 
 AI_DEFAULTS = {
-    "antigravity": {"brand": "Gemini", "top_label": "5H", "bottom_label": "WEEK"},
-    "claude": {"brand": "Claude", "top_label": "5H", "bottom_label": "WEEK"},
-    "codex": {"brand": "Codex", "top_label": "5H", "bottom_label": "WEEK"},
-    "generic": {"brand": "AI", "top_label": "5H", "bottom_label": "WEEK"},
+    "antigravity": {"brand": "Gemini", "theme": "anker", "top_label": "5H", "bottom_label": "WEEK"},
+    "codex": {"brand": "Codex", "theme": "codex", "top_label": "5H", "bottom_label": "WEEK"},
+    "claude": {"brand": "Claude", "theme": "anker", "top_label": "5H", "bottom_label": "WEEK"},
+    "generic": {"brand": "AI", "theme": "anker", "top_label": "5H", "bottom_label": "WEEK"},
 }
 
 DEFAULT_STATE: Dict[str, Any] = {
@@ -49,13 +52,38 @@ DEFAULT_STATE: Dict[str, Any] = {
     "top_label": "5H",
     "bottom_label": "WEEK",
     "quota_cmd": "",
+    "providers": ["antigravity"],
+    "quotas": {
+        "antigravity": {
+            "brand": "Gemini",
+            "theme": "anker",
+            "top_label": "5H",
+            "bottom_label": "WEEK",
+            "five_hour_pct": 100,
+            "weekly_pct": 100,
+            "five_hour_reset": "--",
+            "weekly_reset": "--",
+            "crc": None,
+        },
+        "codex": {
+            "brand": "Codex",
+            "theme": "codex",
+            "top_label": "5H",
+            "bottom_label": "WEEK",
+            "five_hour_pct": 100,
+            "weekly_pct": 100,
+            "five_hour_reset": "--",
+            "weekly_reset": "--",
+            "crc": None,
+        },
+    },
     "quota": {
         "weekly_pct": 100,
         "five_hour_pct": 100,
         "weekly_reset": "--",
         "five_hour_reset": "--",
     },
-    "tasks": [],  # 最近 4 个活跃项目 [{"project": ..., "status": ..., "updated_at": ...}]
+    "tasks": [],
     "quota_crc": None,
     "radar_crc": None,
     "on_air_crc": None,
@@ -84,6 +112,14 @@ def load_state() -> Dict[str, Any]:
             merged.update(data)
             if isinstance(data.get("quota"), dict):
                 merged["quota"].update(data["quota"])
+            if isinstance(data.get("quotas"), dict):
+                for pk, pv in data["quotas"].items():
+                    if isinstance(pv, dict):
+                        base_q = merged["quotas"].get(pk, dict(DEFAULT_STATE["quotas"]["antigravity"]))
+                        base_q.update(pv)
+                        merged["quotas"][pk] = base_q
+            if not isinstance(merged.get("providers"), list) or not merged["providers"]:
+                merged["providers"] = [merged.get("ai") or "antigravity"]
             if not isinstance(merged.get("tasks"), list):
                 merged["tasks"] = []
             return merged
@@ -127,14 +163,33 @@ def wake_screen(dev: A210CClient) -> None:
     dev.set_brightness(100)
 
 
-def update_task_list(state: Dict[str, Any], task_id: str, label: str, status: str) -> List[Dict[str, Any]]:
+def update_task_list(
+    state: Dict[str, Any],
+    task_id: str,
+    label: str,
+    status: str,
+    source: str = "antigravity",
+) -> List[Dict[str, Any]]:
     """按 Agent/会话 ID 追踪最近 3 个活跃 Agent（同一工作区多并发 Agent 互不覆盖）"""
     name = clean_project_name(label)
     tid = (task_id or name).strip()
     tasks = [t for t in state.get("tasks", []) if t.get("id", t.get("project")) != tid]
-    tasks.insert(0, {"id": tid, "project": name, "status": status, "updated_at": int(time.time())})
+    tasks.insert(0, {"id": tid, "project": name, "status": status, "source": source, "updated_at": int(time.time())})
     state["tasks"] = tasks[:3]
     return state["tasks"]
+
+
+def format_seconds_delta(secs: int) -> str:
+    if secs <= 60:
+        return "Soon"
+    days = secs // 86400
+    hours = (secs % 86400) // 3600
+    mins = (secs % 3600) // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{mins}m"
 
 
 def format_reset_delta(iso_str: str) -> str:
@@ -142,18 +197,8 @@ def format_reset_delta(iso_str: str) -> str:
         return "Full"
     try:
         dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        now = datetime.now(timezone.utc)
-        secs = int((dt - now).total_seconds())
-        if secs <= 60:
-            return "Soon"
-        days = secs // 86400
-        hours = (secs % 86400) // 3600
-        mins = (secs % 3600) // 60
-        if days > 0:
-            return f"{days}d {hours}h"
-        if hours > 0:
-            return f"{hours}h {mins}m"
-        return f"{mins}m"
+        secs = int((dt - datetime.now(timezone.utc)).total_seconds())
+        return format_seconds_delta(secs)
     except Exception:
         return "--"
 
@@ -187,7 +232,58 @@ def fetch_antigravity_quota(timeout: float = 12.0) -> Optional[Dict[str, Any]]:
         return None
 
 
-def fetch_live_quota(state: Dict[str, Any], timeout: float = 12.0) -> Optional[Dict[str, Any]]:
+def fetch_codex_quota() -> Optional[Dict[str, Any]]:
+    """纯本地只读读取 Codex CLI/App 会话日志中的 token_count.rate_limits（零凭证、零网络）"""
+    pattern = os.path.expanduser("~/.codex/sessions/**/*.jsonl")
+    files = sorted(glob.glob(pattern, recursive=True), key=os.path.getmtime, reverse=True)
+    if not files:
+        return None
+
+    now_ts = time.time()
+    for path in files[:10]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fp:
+                lines = fp.readlines()
+            for line in reversed(lines):
+                if "rate_limits" not in line:
+                    continue
+                obj = json.loads(line)
+                payload = obj.get("payload", obj)
+                rl = payload.get("rate_limits")
+                if not isinstance(rl, dict):
+                    continue
+                primary = rl.get("primary") or {}
+                secondary = rl.get("secondary") or {}
+                if "used_percent" not in primary or "used_percent" not in secondary:
+                    continue
+
+                def _calc_window(win: Dict[str, Any]) -> tuple:
+                    used = float(win.get("used_percent", 0.0))
+                    resets_at = int(win.get("resets_at") or 0)
+                    if resets_at > 0 and now_ts >= resets_at:
+                        return 100, "Full"
+                    pct = max(0, min(100, int(round(100.0 - used))))
+                    reset_str = format_seconds_delta(int(resets_at - now_ts)) if resets_at > 0 else "--"
+                    return pct, reset_str
+
+                fh_pct, fh_reset = _calc_window(primary)
+                wk_pct, wk_reset = _calc_window(secondary)
+                return {
+                    "five_hour_pct": fh_pct,
+                    "five_hour_reset": fh_reset,
+                    "weekly_pct": wk_pct,
+                    "weekly_reset": wk_reset,
+                }
+        except Exception:
+            continue
+    return None
+
+
+def fetch_provider_quota(provider: str, state: Dict[str, Any], timeout: float = 12.0) -> Optional[Dict[str, Any]]:
+    if provider == "antigravity":
+        return fetch_antigravity_quota(timeout=timeout)
+    if provider == "codex":
+        return fetch_codex_quota()
     custom_cmd = (state.get("quota_cmd") or "").strip()
     if custom_cmd:
         try:
@@ -198,10 +294,6 @@ def fetch_live_quota(state: Dict[str, Any], timeout: float = 12.0) -> Optional[D
                     return obj
         except Exception as e:
             log(f"自定义 quota_cmd 异常: {e}")
-        return None
-
-    if state.get("ai") == "antigravity":
-        return fetch_antigravity_quota(timeout=timeout)
     return None
 
 
@@ -237,7 +329,6 @@ def fetch_antigravity_title(conv_id: str) -> Optional[str]:
         except Exception:
             pass
 
-    # 本地只读兜底：直接从 Antigravity conversation_summaries.db 读取 title（不依赖环境变量）
     db_path = os.path.expanduser("~/.gemini/antigravity/conversation_summaries.db")
     if os.path.exists(db_path):
         try:
@@ -254,6 +345,27 @@ def fetch_antigravity_title(conv_id: str) -> Optional[str]:
                 con.close()
         except Exception:
             pass
+    return None
+
+
+def fetch_codex_title(thread_id: str) -> Optional[str]:
+    """只读读取 ~/.codex/session_index.jsonl 中的会话标题"""
+    if not thread_id:
+        return None
+    idx_path = os.path.expanduser("~/.codex/session_index.jsonl")
+    if not os.path.exists(idx_path):
+        return None
+    try:
+        with open(idx_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+        for line in reversed(lines):
+            if thread_id not in line:
+                continue
+            obj = json.loads(line)
+            if obj.get("id") == thread_id and obj.get("thread_name"):
+                return str(obj["thread_name"]).strip()
+    except Exception:
+        pass
     return None
 
 
@@ -284,22 +396,38 @@ def resolve_project_name(payload: Dict[str, Any]) -> str:
     return load_state().get("brand", "AI")
 
 
-def render_current_quota(state: Dict[str, Any]) -> bytes:
-    q = state["quota"]
+def render_provider_quota_jpg(provider: str, state: Dict[str, Any]) -> bytes:
+    q_map = state.setdefault("quotas", {})
+    preset = AI_DEFAULTS.get(provider, AI_DEFAULTS["generic"])
+    entry = q_map.setdefault(
+        provider,
+        {
+            "brand": preset["brand"],
+            "theme": preset["theme"],
+            "top_label": preset["top_label"],
+            "bottom_label": preset["bottom_label"],
+            "five_hour_pct": state["quota"].get("five_hour_pct", 100),
+            "weekly_pct": state["quota"].get("weekly_pct", 100),
+            "five_hour_reset": state["quota"].get("five_hour_reset", "--"),
+            "weekly_reset": state["quota"].get("weekly_reset", "--"),
+            "crc": None,
+        },
+    )
     return render_quota_card(
-        brand=str(state.get("brand", "Gemini")),
-        five_hour_pct=int(q["five_hour_pct"]),
-        weekly_pct=int(q["weekly_pct"]),
-        five_hour_reset=str(q["five_hour_reset"]),
-        weekly_reset=str(q["weekly_reset"]),
-        top_label=str(state.get("top_label", "5H")),
-        bottom_label=str(state.get("bottom_label", "WEEK")),
+        brand=str(entry.get("brand", preset["brand"])),
+        five_hour_pct=int(entry.get("five_hour_pct", 100)),
+        weekly_pct=int(entry.get("weekly_pct", 100)),
+        five_hour_reset=str(entry.get("five_hour_reset", "--")),
+        weekly_reset=str(entry.get("weekly_reset", "--")),
+        top_label=str(entry.get("top_label", "5H")),
+        bottom_label=str(entry.get("bottom_label", "WEEK")),
+        accent_theme=str(entry.get("theme", preset["theme"])),
     )
 
 
-def upload_and_replace_slot(dev: A210CClient, state: Dict[str, Any], key: str, jpg: bytes, force: bool = False) -> Optional[int]:
+def upload_and_replace_slot(dev: A210CClient, container: Dict[str, Any], key: str, jpg: bytes, force: bool = False) -> Optional[int]:
     new_crc = crc16_ccitt_false(jpg)
-    old_crc = state.get(key)
+    old_crc = container.get(key)
     if not force and old_crc == new_crc:
         return old_crc
     ok, uploaded_crc, dt = dev.push_screensaver(jpg)
@@ -308,7 +436,7 @@ def upload_and_replace_slot(dev: A210CClient, state: Dict[str, Any], key: str, j
         ok, uploaded_crc, dt = dev.push_screensaver(jpg)
     if ok:
         log(f"更新槽位 {key} ok, crc=0x{uploaded_crc:04X}, {dt:.2f}s")
-        state[key] = uploaded_crc
+        container[key] = uploaded_crc
         if old_crc and old_crc != uploaded_crc:
             time.sleep(0.35)
             dev.delete_screensaver_by_crc(old_crc)
@@ -337,20 +465,76 @@ def schedule_sleep_timer(expected_seq: int, idle_sec: float = 120.0) -> None:
         spawn_bg(["sleep-after", "--seq", str(expected_seq), "--delay", str(idle_sec)])
 
 
-def cmd_init(ai: Optional[str], brand: Optional[str], idle_sec: float) -> None:
+def _fetch_all_providers_parallel(providers: List[str], state: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Dict[str, Any]]:
+    results: Dict[str, Dict[str, Any]] = {}
+    lock = threading.Lock()
+    threads = []
+
+    def _worker(pv: str):
+        data = fetch_provider_quota(pv, state, timeout=timeout)
+        if data:
+            with lock:
+                results[pv] = data
+
+    for pv in providers:
+        t = threading.Thread(target=_worker, args=(pv,), daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(timeout=timeout)
+    return results
+
+
+def _apply_provider_results(state: Dict[str, Any], results: Dict[str, Dict[str, Any]]) -> None:
+    q_map = state.setdefault("quotas", {})
+    for pv, data in results.items():
+        preset = AI_DEFAULTS.get(pv, AI_DEFAULTS["generic"])
+        entry = q_map.setdefault(
+            pv,
+            {
+                "brand": preset["brand"],
+                "theme": preset["theme"],
+                "top_label": preset["top_label"],
+                "bottom_label": preset["bottom_label"],
+                "crc": None,
+            },
+        )
+        entry.update(data)
+    primary = (state.get("providers") or [state.get("ai", "antigravity")])[0]
+    if primary in q_map:
+        state["quota"] = {
+            "five_hour_pct": q_map[primary].get("five_hour_pct", 100),
+            "weekly_pct": q_map[primary].get("weekly_pct", 100),
+            "five_hour_reset": q_map[primary].get("five_hour_reset", "--"),
+            "weekly_reset": q_map[primary].get("weekly_reset", "--"),
+        }
+
+
+def cmd_init(ai: Optional[str], brand: Optional[str], providers_arg: Optional[str], idle_sec: float) -> None:
     state = load_state()
+    if providers_arg:
+        providers = [p.strip() for p in providers_arg.split(",") if p.strip()]
+        if providers:
+            state["providers"] = providers
+    elif ai:
+        state["ai"] = ai
+        if ai not in state.get("providers", []):
+            state["providers"] = [ai]
+
     if ai:
         state["ai"] = ai
         preset = AI_DEFAULTS.get(ai, AI_DEFAULTS["generic"])
         state["brand"] = brand or preset["brand"]
         state["top_label"] = preset["top_label"]
         state["bottom_label"] = preset["bottom_label"]
+        if ai in state["quotas"] and brand:
+            state["quotas"][ai]["brand"] = brand
     elif brand:
         state["brand"] = brand
 
-    live = fetch_live_quota(state)
-    if live:
-        state["quota"].update(live)
+    providers = state.get("providers") or ["antigravity"]
+    results = _fetch_all_providers_parallel(providers, state, timeout=12.0)
+    _apply_provider_results(state, results)
     save_state(state)
 
     port = find_a210c_port()
@@ -358,21 +542,29 @@ def cmd_init(ai: Optional[str], brand: Optional[str], idle_sec: float) -> None:
         dev.send_heartbeat()
         time.sleep(0.08)
         wake_screen(dev)
-        dev.set_lock_screen_time(0)  # 30s 硬件熄屏档，配合 0x021F 00 实现真正关背光
+        dev.set_lock_screen_time(0)
 
-        # 清理旧版本遗留的 working_crc / black_crc
-        for legacy_key in ("working_crc", "black_crc"):
+        # 清理旧版本遗留槽位
+        for legacy_key in ("working_crc", "black_crc", "quota_crc"):
             old_c = state.pop(legacy_key, None)
-            if old_c:
+            if old_c and old_c not in [state["quotas"].get(p, {}).get("crc") for p in providers]:
                 dev.delete_screensaver_by_crc(old_c)
+                time.sleep(0.2)
 
-        quota_crc = upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=True)
-        time.sleep(0.15)
+        first_crc = None
+        for pv in providers:
+            jpg = render_provider_quota_jpg(pv, state)
+            crc_val = upload_and_replace_slot(dev, state["quotas"][pv], "crc", jpg, force=True)
+            if first_crc is None:
+                first_crc = crc_val
+            if pv == providers[0]:
+                state["quota_crc"] = crc_val
+
         radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=True)
 
-        if quota_crc:
+        if first_crc:
             time.sleep(0.1)
-            dev.set_screensaver_by_crc(quota_crc)
+            dev.set_screensaver_by_crc(first_crc)
 
         state["current_screen"] = "quota"
         state["turn_working_shown"] = False
@@ -381,24 +573,25 @@ def cmd_init(ai: Optional[str], brand: Optional[str], idle_sec: float) -> None:
         save_state(state)
 
         carousel = dev.get_carousel_state()
-        q = state["quota"]
+        summary_parts = []
+        for pv in providers:
+            e = state["quotas"].get(pv, {})
+            summary_parts.append(f"{e.get('brand', pv)}(5H={e.get('five_hour_pct')}%,WK={e.get('weekly_pct')}%)")
         print(
-            f"初始化完成！AI={state['ai']} ({state['brand']}), "
-            f"5H={q['five_hour_pct']}% ({q['five_hour_reset']}), "
-            f"WEEK={q['weekly_pct']}% ({q['weekly_reset']}), "
-            f"quota=0x{quota_crc or 0:04X}, radar=0x{radar_crc or 0:04X}, "
-            f"槽位占用={carousel['count'] if carousel else '?'}/8"
+            f"初始化完成！providers={providers} -> {' | '.join(summary_parts)}, "
+            f"radar=0x{radar_crc or 0:04X}, 槽位占用={carousel['count'] if carousel else '?'}/8"
         )
     schedule_sleep_timer(state["activity_seq"], idle_sec)
 
 
 def cmd_sync(idle_sec: float) -> None:
     state = load_state()
-    live = fetch_live_quota(state)
-    if not live:
-        print("当前 AI 未配置自动额度拉取或拉取失败")
+    providers = state.get("providers") or [state.get("ai", "antigravity")]
+    results = _fetch_all_providers_parallel(providers, state, timeout=12.0)
+    if not results:
+        print("未能拉取到任何平台的实时额度")
         return
-    state["quota"].update(live)
+    _apply_provider_results(state, results)
     save_state(state)
 
     port = find_a210c_port()
@@ -406,10 +599,15 @@ def cmd_sync(idle_sec: float) -> None:
         dev.send_heartbeat()
         time.sleep(0.08)
         wake_screen(dev)
-        quota_crc = upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=False)
-        if quota_crc:
+        first_crc = None
+        for pv in providers:
+            jpg = render_provider_quota_jpg(pv, state)
+            crc_val = upload_and_replace_slot(dev, state["quotas"][pv], "crc", jpg, force=False)
+            if first_crc is None:
+                first_crc = crc_val
+        if first_crc:
             time.sleep(0.1)
-            dev.set_screensaver_by_crc(quota_crc)
+            dev.set_screensaver_by_crc(first_crc)
         state["current_screen"] = "quota"
         state["turn_working_shown"] = False
         state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
@@ -417,14 +615,20 @@ def cmd_sync(idle_sec: float) -> None:
     schedule_sleep_timer(state["activity_seq"], idle_sec)
 
 
-def cmd_quota(five_h: int, week: int, h_reset: Optional[str], w_reset: Optional[str], idle_sec: float) -> None:
+def cmd_quota(five_h: int, week: int, h_reset: Optional[str], w_reset: Optional[str], provider: Optional[str], idle_sec: float) -> None:
     state = load_state()
-    state["quota"]["five_hour_pct"] = max(0, min(100, five_h))
-    state["quota"]["weekly_pct"] = max(0, min(100, week))
+    pv = provider or (state.get("providers") or [state.get("ai", "antigravity")])[0]
+    preset = AI_DEFAULTS.get(pv, AI_DEFAULTS["generic"])
+    entry = state.setdefault("quotas", {}).setdefault(
+        pv,
+        {"brand": preset["brand"], "theme": preset["theme"], "top_label": "5H", "bottom_label": "WEEK", "crc": None},
+    )
+    entry["five_hour_pct"] = max(0, min(100, five_h))
+    entry["weekly_pct"] = max(0, min(100, week))
     if h_reset is not None:
-        state["quota"]["five_hour_reset"] = h_reset
+        entry["five_hour_reset"] = h_reset
     if w_reset is not None:
-        state["quota"]["weekly_reset"] = w_reset
+        entry["weekly_reset"] = w_reset
     save_state(state)
 
     port = find_a210c_port()
@@ -432,10 +636,10 @@ def cmd_quota(five_h: int, week: int, h_reset: Optional[str], w_reset: Optional[
         dev.send_heartbeat()
         time.sleep(0.08)
         wake_screen(dev)
-        quota_crc = upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=True)
-        if quota_crc:
+        crc_val = upload_and_replace_slot(dev, entry, "crc", render_provider_quota_jpg(pv, state), force=True)
+        if crc_val:
             time.sleep(0.1)
-            dev.set_screensaver_by_crc(quota_crc)
+            dev.set_screensaver_by_crc(crc_val)
         state["current_screen"] = "quota"
         state["turn_working_shown"] = False
         state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
@@ -444,7 +648,6 @@ def cmd_quota(five_h: int, week: int, h_reset: Optional[str], w_reset: Optional[
 
 
 def resolve_agent_label(conv_id: str, fallback_project: str) -> str:
-    """优先使用 Agent 对话标题（区分同工作区多 Agent），无标题时回退项目名"""
     if conv_id:
         title = fetch_antigravity_title(conv_id)
         if title:
@@ -452,8 +655,7 @@ def resolve_agent_label(conv_id: str, fallback_project: str) -> str:
     return clean_project_name(fallback_project)
 
 
-def cmd_working(project: str = "AI", task_id: str = "", hold_sec: float = 3.0) -> None:
-    """开始任务：按 Agent ID 更新多任务雷达为 working -> 唤醒并展示雷达 (3s) -> 切回额度页"""
+def cmd_working(project: str = "AI", task_id: str = "", source: str = "antigravity", hold_sec: float = 3.0) -> None:
     try:
         port = find_a210c_port()
     except FileNotFoundError:
@@ -465,7 +667,6 @@ def cmd_working(project: str = "AI", task_id: str = "", hold_sec: float = 3.0) -
     try:
         with serial_lock(timeout=5.0), A210CClient(port) as dev:
             state = load_state()
-            # 同一 Agent 在同一轮内不重复弹窗；但不同 Agent 启动时仍会更新雷达
             active_working_ids = {t.get("id") for t in state.get("tasks", []) if t.get("status") == "working"}
             if state.get("on_air_active") or tid in active_working_ids:
                 return
@@ -473,10 +674,8 @@ def cmd_working(project: str = "AI", task_id: str = "", hold_sec: float = 3.0) -
             time.sleep(0.05)
             wake_screen(dev)
 
-            update_task_list(state, tid, label, "working")
+            update_task_list(state, tid, label, "working", source=source)
             radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=False)
-            if not state.get("quota_crc"):
-                upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=True)
 
             if radar_crc:
                 time.sleep(0.1)
@@ -505,17 +704,18 @@ def cmd_working(project: str = "AI", task_id: str = "", hold_sec: float = 3.0) -
                 return
             dev.send_heartbeat()
             time.sleep(0.05)
-            if state.get("quota_crc"):
-                dev.set_screensaver_by_crc(state["quota_crc"])
+            first_pv = (state.get("providers") or ["antigravity"])[0]
+            q_crc = state.get("quotas", {}).get(first_pv, {}).get("crc") or state.get("quota_crc")
+            if q_crc:
+                dev.set_screensaver_by_crc(q_crc)
                 state["current_screen"] = "quota"
                 save_state(state)
-                log(f"雷达 3s 结束 -> 切回额度页 0x{state['quota_crc']:04X}")
+                log(f"雷达 3s 结束 -> 切回额度页 0x{q_crc:04X}")
     except Exception as e:
         log(f"working 切回额度异常: {e}")
 
 
 def cmd_sleep_after(expected_seq: int, delay_sec: float = 120.0) -> None:
-    """真正硬件熄屏：等待 (delay_sec - 30) 秒后关闭自定义屏保 (0x021F 00) + 30s 锁屏，满 2 分钟彻底断电熄屏"""
     wait_before_hw_off = max(1.0, delay_sec - 30.0)
     time.sleep(wait_before_hw_off)
     state = load_state()
@@ -529,8 +729,8 @@ def cmd_sleep_after(expected_seq: int, delay_sec: float = 120.0) -> None:
                 return
             dev.send_heartbeat()
             time.sleep(0.05)
-            dev.set_lock_screen_time(0)       # 30s 硬件自动关背光
-            dev.set_screensaver_switch(False) # 退出常亮屏保，交由硬件彻底息屏
+            dev.set_lock_screen_time(0)
+            dev.set_screensaver_switch(False)
             state["current_screen"] = "sleep"
             save_state(state)
             log(f"无操作满 {delay_sec:.0f}s，已下发 0x021F 00 进入真正硬件熄屏")
@@ -542,18 +742,23 @@ def cmd_notify(
     project: str,
     status: str = "done",
     task_id: str = "",
+    source: str = "antigravity",
     hold_sec: float = 8.0,
-    quota_sec: float = 8.0,
+    quota_sec: float = 6.0,
     idle_sec: float = 120.0,
 ) -> None:
     """
-    结束任务完整节奏（按 Agent ID 独立追踪，优先显示 Agent 对话标题）：
-    1) 展示卡通状态卡 (hold_sec)，后台并行拉取最新额度
-    2) 展示最新双进度条额度页 (quota_sec)
-    3) 展示最新多 Agent 状态雷达，并启动无操作 2 分钟真正硬件熄屏倒计时
+    方案 A 完整流转：
+    1) 状态卡 (hold_sec) —— 期间后台并行拉取各平台最新额度并更新槽位
+    2) 按顺序轮切各平台额度页 (优先展示触发本次任务的平台，每页 quota_sec)
+    3) 展示统一多 AI 状态雷达，并启动 2 分钟真正硬件熄屏倒计时
     """
-    clean_name = resolve_agent_label(task_id, project)
+    if source == "codex":
+        clean_name = clean_project_name(fetch_codex_title(task_id) or project)
+    else:
+        clean_name = resolve_agent_label(task_id, project)
     tid = task_id or clean_name
+
     try:
         port = find_a210c_port()
     except FileNotFoundError:
@@ -561,31 +766,33 @@ def cmd_notify(
 
     init_state = load_state()
     if init_state.get("on_air_active"):
-        update_task_list(init_state, tid, clean_name, status)
+        update_task_list(init_state, tid, clean_name, status, source=source)
         init_state["turn_working_shown"] = False
         save_state(init_state)
         return
 
-    live_box: Dict[str, Any] = {"data": None}
+    providers = init_state.get("providers") or [source]
+    live_results: Dict[str, Dict[str, Any]] = {}
 
     def _fetch_worker():
-        live_box["data"] = fetch_live_quota(init_state, timeout=10.0)
+        res = _fetch_all_providers_parallel(providers, init_state, timeout=10.0)
+        live_results.update(res)
 
     t_fetch = threading.Thread(target=_fetch_worker, daemon=True)
     t_fetch.start()
 
     final_seq = None
     try:
-        with serial_lock(timeout=35.0), A210CClient(port) as dev:
+        with serial_lock(timeout=40.0), A210CClient(port) as dev:
             dev.send_heartbeat()
             time.sleep(0.06)
             wake_screen(dev)
 
             state = load_state()
-            update_task_list(state, tid, clean_name, status)
+            update_task_list(state, tid, clean_name, status, source=source)
             state["turn_working_shown"] = False
 
-            # 1) 上传并展示卡通状态卡
+            # 1) 展示卡通状态卡
             card_jpg = render_status_card(clean_name, status=status)
             ok_card, card_crc, _ = dev.push_screensaver(card_jpg)
             t_card = time.monotonic()
@@ -595,36 +802,47 @@ def cmd_notify(
                 state["current_screen"] = "status"
                 state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
                 save_state(state)
-                log(f"阶段1: 显示 [{status}] {clean_name!r} (id={tid[:8]}) 0x{card_crc:04X} ({hold_sec}s)")
+                log(f"阶段1: 显示 [{source}/{status}] {clean_name!r} (id={tid[:8]}) 0x{card_crc:04X} ({hold_sec}s)")
                 time.sleep(0.45)
 
-            # 趁状态卡停留期间：更新最新雷达图 + 等待最新额度并更新额度图
+            # 状态卡展示期间：更新雷达槽位 + 等待各平台额度并更新对应槽位
             radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=False)
             t_fetch.join(timeout=max(0.5, hold_sec - 2.0))
-            if live_box["data"]:
-                state["quota"].update(live_box["data"])
-            quota_crc = upload_and_replace_slot(dev, state, "quota_crc", render_current_quota(state), force=False)
+            if live_results:
+                _apply_provider_results(state, live_results)
+            for pv in providers:
+                jpg = render_provider_quota_jpg(pv, state)
+                upload_and_replace_slot(dev, state["quotas"][pv], "crc", jpg, force=False)
             save_state(state)
 
             remain_card = hold_sec - (time.monotonic() - t_card)
             if remain_card > 0:
                 time.sleep(remain_card)
 
-            # 2) 展示最新双进度条额度页 (quota_sec)
-            state = load_state()
-            if not state.get("on_air_active") and state.get("current_screen") != "working":
-                if quota_crc:
-                    dev.set_screensaver_by_crc(quota_crc)
+            # 清理临时状态卡前先把画面切到第一页额度
+            ordered_pvs = ([source] if source in providers else []) + [p for p in providers if p != source]
+
+            for idx, pv in enumerate(ordered_pvs):
+                state = load_state()
+                if state.get("on_air_active") or state.get("current_screen") == "working":
+                    break
+                q_crc = state.get("quotas", {}).get(pv, {}).get("crc")
+                if q_crc:
+                    dev.set_screensaver_by_crc(q_crc)
                     state["current_screen"] = "quota"
                     save_state(state)
-                    log(f"阶段2: 展示额度页 0x{quota_crc:04X} ({quota_sec}s)")
-                time.sleep(0.25)
-                if ok_card and card_crc not in (quota_crc, radar_crc):
-                    dev.delete_screensaver_by_crc(card_crc)
-                if quota_sec > 0.3:
-                    time.sleep(quota_sec - 0.25)
+                    log(f"阶段2.{idx+1}: 展示 {pv} 额度页 0x{q_crc:04X} ({quota_sec}s)")
+                if idx == 0 and ok_card:
+                    time.sleep(0.25)
+                    protected = {radar_crc} | {state.get("quotas", {}).get(p, {}).get("crc") for p in providers}
+                    if card_crc not in protected:
+                        dev.delete_screensaver_by_crc(card_crc)
+                    if quota_sec > 0.3:
+                        time.sleep(quota_sec - 0.25)
+                elif quota_sec > 0:
+                    time.sleep(quota_sec)
 
-            # 3) 展示最新多 Agent 状态雷达，并启动 2 分钟真正硬件熄屏倒计时
+            # 3) 切回统一多 AI 状态雷达并启动 2 分钟硬件熄屏倒计时
             state = load_state()
             if not state.get("on_air_active") and state.get("current_screen") != "working":
                 if radar_crc:
@@ -642,7 +860,6 @@ def cmd_notify(
 
 
 def cmd_on_air(app_name: str = "飞书会议", off: bool = False, idle_sec: float = 120.0) -> None:
-    """开启或关闭会议防打扰状态牌 (ON AIR)"""
     port = find_a210c_port()
     with serial_lock(timeout=15.0), A210CClient(port) as dev:
         dev.send_heartbeat()
@@ -679,16 +896,12 @@ def cmd_on_air(app_name: str = "飞书会议", off: bool = False, idle_sec: floa
 
 
 def detect_active_meeting() -> Optional[str]:
-    """轻量检测飞书会议 / 腾讯会议 / Zoom 是否正在开会（无需辅助功能权限）"""
     try:
         out = subprocess.check_output(["ps", "-eo", "comm,args"], text=True, stderr=subprocess.DEVNULL)
         low = out.lower()
-        # 腾讯会议通话子进程 / 飞书音视频 RTC 进程 / Zoom 会议进程
         if "wemeet" in low or "tencentmeeting" in low:
-            if "wemeetapp" in low or "rtc" in low or "audiocapture" in low or "meeting" in low:
-                # 进一步确认系统麦克风/音频输入有活跃占用或会议窗口存在
-                if "tencentmeeting.app/contents/macos/tencentmeeting" in low:
-                    return "腾讯会议"
+            if "tencentmeeting.app/contents/macos/tencentmeeting" in low:
+                return "腾讯会议"
         if "lark.app" in low and ("bytevc" in low or "rtc" in low or "meeting" in low or "vc_" in low):
             return "飞书会议"
         if "zoom.us" in low and "cpthost" in low:
@@ -699,7 +912,6 @@ def detect_active_meeting() -> Optional[str]:
 
 
 def cmd_watch_meeting(interval: float = 5.0) -> None:
-    """按需前台运行的会议防打扰监听（Ctrl+C 退出，不驻留系统后台）"""
     print(f"开始监听飞书/腾讯会议/Zoom 会议状态（每 {interval:.0f}s 检测，Ctrl+C 退出）...")
     active_app: Optional[str] = None
     try:
@@ -737,7 +949,6 @@ def extract_task_id(payload: Dict[str, Any]) -> str:
 
 
 def is_subagent(conv_id: str) -> bool:
-    """判断给定 conversationId 是否为子代理 / Swarm worker（只对顶层主对话发通知，避免子代理刷屏误报）"""
     if not conv_id:
         return False
 
@@ -789,7 +1000,6 @@ def is_subagent(conv_id: str) -> bool:
                 return True
         except Exception:
             pass
-
     return False
 
 
@@ -804,7 +1014,7 @@ def cmd_hook_working() -> None:
     active_working_ids = {t.get("id") for t in state.get("tasks", []) if t.get("status") == "working"}
     if not state.get("on_air_active") and (tid not in active_working_ids if tid else not state.get("turn_working_shown")):
         proj = resolve_project_name(payload)
-        spawn_bg(["working", "--project", proj, "--task-id", tid, "--hold", "3"])
+        spawn_bg(["working", "--project", proj, "--task-id", tid, "--source", "antigravity", "--hold", "3"])
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
@@ -817,12 +1027,12 @@ def cmd_hook_waiting(hold_sec: float = 12.0, idle_sec: float = 120.0) -> None:
         sys.stdout.flush()
         return
     proj = resolve_project_name(payload)
-    spawn_bg(["notify", "--project", proj, "--task-id", tid, "--status", "waiting", "--hold", str(hold_sec), "--quota-sec", "6", "--idle", str(idle_sec)])
+    spawn_bg(["notify", "--project", proj, "--task-id", tid, "--source", "antigravity", "--status", "waiting", "--hold", str(hold_sec), "--quota-sec", "6", "--idle", str(idle_sec)])
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
 
-def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 8.0, idle_sec: float = 120.0) -> None:
+def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 6.0, idle_sec: float = 120.0) -> None:
     payload = _read_stdin_json()
     tid = extract_task_id(payload)
     if is_subagent(tid):
@@ -854,61 +1064,74 @@ def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 8.0, idle_sec: float
 
     if status:
         proj = resolve_project_name(payload)
-        spawn_bg(["notify", "--project", proj, "--task-id", tid, "--status", status, "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
+        spawn_bg(["notify", "--project", proj, "--task-id", tid, "--source", "antigravity", "--status", status, "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
 
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
 
-def cmd_hook_codex(json_arg: Optional[str], hold_sec: float = 8.0, idle_sec: float = 120.0) -> None:
-    try:
-        payload = json.loads(json_arg) if json_arg else _read_stdin_json()
-    except Exception:
-        payload = {}
+def cmd_hook_codex(json_args: Optional[List[str]] = None, hold_sec: float = 8.0, quota_sec: float = 6.0, idle_sec: float = 120.0) -> None:
+    """兼容 Codex CLI 与 Codex Desktop：从参数列表找第一个 JSON 串（忽略如 turn-ended 等非 JSON 参数）"""
+    payload: Dict[str, Any] = {}
+    for arg in (json_args or []):
+        s = str(arg or "").strip()
+        if s.startswith("{"):
+            try:
+                payload = json.loads(s)
+                break
+            except Exception:
+                continue
+    if not payload:
+        payload = _read_stdin_json()
+
     proj = resolve_project_name(payload)
     tid = extract_task_id(payload)
-    spawn_bg(["notify", "--project", proj, "--task-id", tid, "--status", "done", "--hold", str(hold_sec), "--quota-sec", "8", "--idle", str(idle_sec)])
+    spawn_bg(["notify", "--project", proj, "--task-id", tid, "--source", "codex", "--status", "done", "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Anker A210C AI Status, Quota & Radar Display")
+    parser = argparse.ArgumentParser(description="Anker A210C AI Status, Multi-Provider Quota & Radar Display")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_i = sub.add_parser("init", help="初始化常驻槽位 (quota / radar) 并配置真正硬件熄屏")
+    p_i = sub.add_parser("init", help="初始化常驻槽位 (支持 --providers antigravity,codex)")
     p_i.add_argument("--ai", choices=list(AI_DEFAULTS.keys()), default=None)
     p_i.add_argument("--brand", default=None)
+    p_i.add_argument("--providers", default=None, help="逗号分隔启用的额度平台，如 antigravity,codex")
     p_i.add_argument("--idle", type=float, default=120.0)
 
-    p_s = sub.add_parser("sync", help="拉取最新额度并上屏")
+    p_s = sub.add_parser("sync", help="拉取所有启用平台最新额度并上屏")
     p_s.add_argument("--idle", type=float, default=120.0)
 
-    p_q = sub.add_parser("quota", help="手动更新额度百分比与重置倒计时")
+    p_q = sub.add_parser("quota", help="手动更新指定平台额度百分比与重置倒计时")
     p_q.add_argument("--5h", dest="five_h", type=int, required=True)
     p_q.add_argument("--week", type=int, required=True)
     p_q.add_argument("--h-reset", default=None)
     p_q.add_argument("--w-reset", default=None)
+    p_q.add_argument("--provider", default=None)
     p_q.add_argument("--idle", type=float, default=120.0)
 
     p_wk = sub.add_parser("working", help="更新雷达为工作中并展示 3 秒后切回额度页")
     p_wk.add_argument("--project", default="AI")
     p_wk.add_argument("--task-id", default="")
+    p_wk.add_argument("--source", default="antigravity")
     p_wk.add_argument("--hold", type=float, default=3.0)
 
     p_sl = sub.add_parser("sleep-after", help="内部使用：无操作倒计时后真正硬件熄屏")
     p_sl.add_argument("--seq", type=int, required=True)
     p_sl.add_argument("--delay", type=float, default=120.0)
 
-    p_n = sub.add_parser("notify", help="状态卡 -> 额度页 -> 雷达页 -> 2分钟硬件熄屏")
+    p_n = sub.add_parser("notify", help="状态卡 -> 方案A双额度轮切 -> 雷达页 -> 2分钟硬件熄屏")
     p_n.add_argument("--project", required=True)
     p_n.add_argument("--task-id", default="")
+    p_n.add_argument("--source", default="antigravity")
     p_n.add_argument("--status", choices=["done", "waiting", "pending", "error"], default="done")
     p_n.add_argument("--hold", type=float, default=8.0)
-    p_n.add_argument("--quota-sec", type=float, default=8.0)
+    p_n.add_argument("--quota-sec", type=float, default=6.0)
     p_n.add_argument("--idle", type=float, default=120.0)
 
     p_air = sub.add_parser("on-air", help="开启/关闭会议防打扰状态牌 (ON AIR)")
-    p_air.add_argument("--app", default="飞书会议", help="会议软件名（如 飞书会议 / 腾讯会议）")
-    p_air.add_argument("--off", action="store_true", help="退出 ON AIR 防打扰模式")
+    p_air.add_argument("--app", default="飞书会议")
+    p_air.add_argument("--off", action="store_true")
     p_air.add_argument("--idle", type=float, default=120.0)
 
     p_wm = sub.add_parser("watch-meeting", help="前台监听飞书/腾讯会议/Zoom 自动切 ON AIR")
@@ -922,27 +1145,28 @@ def main():
 
     p_hs = sub.add_parser("hook-stop", help="Hook: Stop")
     p_hs.add_argument("--hold", type=float, default=8.0)
-    p_hs.add_argument("--quota-sec", type=float, default=8.0)
+    p_hs.add_argument("--quota-sec", type=float, default=6.0)
     p_hs.add_argument("--idle", type=float, default=120.0)
 
-    p_hc = sub.add_parser("hook-codex", help="Hook: OpenAI Codex CLI notify")
-    p_hc.add_argument("payload", nargs="?", default=None)
+    p_hc = sub.add_parser("hook-codex", help="Hook: OpenAI Codex CLI / App notify")
+    p_hc.add_argument("payload", nargs="*")
     p_hc.add_argument("--hold", type=float, default=8.0)
+    p_hc.add_argument("--quota-sec", type=float, default=6.0)
     p_hc.add_argument("--idle", type=float, default=120.0)
 
     args = parser.parse_args()
     if args.cmd == "init":
-        cmd_init(args.ai, args.brand, args.idle)
+        cmd_init(args.ai, args.brand, args.providers, args.idle)
     elif args.cmd == "sync":
         cmd_sync(args.idle)
     elif args.cmd == "quota":
-        cmd_quota(args.five_h, args.week, args.h_reset, args.w_reset, args.idle)
+        cmd_quota(args.five_h, args.week, args.h_reset, args.w_reset, args.provider, args.idle)
     elif args.cmd == "working":
-        cmd_working(args.project, args.task_id, args.hold)
+        cmd_working(args.project, args.task_id, args.source, args.hold)
     elif args.cmd == "sleep-after":
         cmd_sleep_after(args.seq, args.delay)
     elif args.cmd == "notify":
-        cmd_notify(args.project, args.status, args.task_id, args.hold, args.quota_sec, args.idle)
+        cmd_notify(args.project, args.status, args.task_id, args.source, args.hold, args.quota_sec, args.idle)
     elif args.cmd == "on-air":
         cmd_on_air(args.app, args.off, args.idle)
     elif args.cmd == "watch-meeting":
@@ -954,7 +1178,7 @@ def main():
     elif args.cmd == "hook-stop":
         cmd_hook_stop(args.hold, args.quota_sec, args.idle)
     elif args.cmd == "hook-codex":
-        cmd_hook_codex(args.payload, args.hold, args.idle)
+        cmd_hook_codex(args.payload, args.hold, args.quota_sec, args.idle)
 
 
 if __name__ == "__main__":
