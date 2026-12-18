@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
 Anker A210C AI Status, Multi-Provider Quota & Radar Controller
-支持 Antigravity (Gemini) + OpenAI Codex (ChatGPT) + Claude Code + 任意自定义 AI。
+支持 Antigravity (Gemini) + OpenAI Codex (GPT) + Claude Code + 任意自定义 AI。
 
-方案 A（双平台两页轮切）：
-- 开始任务 (PreInvocation): 更新多 AI 雷达 -> 展示雷达 (3s) -> 切回主额度页
-- 结束任务 (Stop / Codex notify):
-    1) 展示卡通状态卡 (hold_sec, 默认 8s)，后台并行拉取各启用平台最新额度
-    2) 依次轮切各启用平台额度页 (先展示触发本次任务的 AI 额度页，再展示其余平台额度页，每页 quota_sec, 默认 6s)
-    3) 展示统一多 AI 状态雷达，并启动无操作 2 分钟真正硬件熄屏倒计时 (0x0211 00 + 0x021F 00)
+核心机制（无跳屏、同状态合并、活跃门控）：
+- 原子事件队列 + 单例聚合执行器 (run-queue)：避免多任务并发抢锁闪屏
+- 同状态多任务合并展示（例如「路由器管理、安克拓展坞折腾 已完成」）
+- 固定额度轮播顺序：GPT (codex) -> Gemini (antigravity)，自动跳过未启用或超过 30 分钟无活动的 AI
+- 开始任务 (working)：静默更新统一 Tasks 雷达页，不打断正在进行的播报、也不 3s 跳屏
 """
 
 import argparse
@@ -38,10 +37,15 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_PATH = os.path.join(REPO_DIR, "state.json")
 LOG_PATH = os.path.join(REPO_DIR, "dock.log")
 LOCK_PATH = "/tmp/anker_a210c_ai_dock.lock"
+STATE_LOCK_PATH = "/tmp/anker_a210c_state.lock"
+RUNNER_LOCK_PATH = "/tmp/anker_a210c_runner.lock"
+
+PROVIDER_DISPLAY_ORDER = ["codex", "antigravity", "claude", "generic"]
+ACTIVE_WINDOW_SEC = 1800
 
 AI_DEFAULTS = {
     "antigravity": {"brand": "Gemini", "theme": "anker", "top_label": "5H", "bottom_label": "WEEK"},
-    "codex": {"brand": "Codex", "theme": "codex", "top_label": "5H", "bottom_label": "WEEK"},
+    "codex": {"brand": "GPT", "theme": "codex", "top_label": "5H", "bottom_label": "WEEK"},
     "claude": {"brand": "Claude", "theme": "anker", "top_label": "5H", "bottom_label": "WEEK"},
     "generic": {"brand": "AI", "theme": "anker", "top_label": "5H", "bottom_label": "WEEK"},
 }
@@ -53,6 +57,10 @@ DEFAULT_STATE: Dict[str, Any] = {
     "bottom_label": "WEEK",
     "quota_cmd": "",
     "providers": ["antigravity"],
+    "active_window_sec": ACTIVE_WINDOW_SEC,
+    "provider_last_active": {},
+    "pending_events": [],
+    "pending_working": False,
     "quotas": {
         "antigravity": {
             "brand": "Gemini",
@@ -66,7 +74,7 @@ DEFAULT_STATE: Dict[str, Any] = {
             "crc": None,
         },
         "codex": {
-            "brand": "Codex",
+            "brand": "GPT",
             "theme": "codex",
             "top_label": "5H",
             "bottom_label": "WEEK",
@@ -122,6 +130,15 @@ def load_state() -> Dict[str, Any]:
                 merged["providers"] = [merged.get("ai") or "antigravity"]
             if not isinstance(merged.get("tasks"), list):
                 merged["tasks"] = []
+            if not isinstance(merged.get("provider_last_active"), dict):
+                merged["provider_last_active"] = {}
+            if not isinstance(merged.get("pending_events"), list):
+                merged["pending_events"] = []
+            merged["pending_working"] = bool(merged.get("pending_working", False))
+            if not isinstance(merged.get("active_window_sec"), (int, float)) or merged["active_window_sec"] <= 0:
+                merged["active_window_sec"] = ACTIVE_WINDOW_SEC
+            if merged.get("quotas", {}).get("codex", {}).get("brand") == "Codex":
+                merged["quotas"]["codex"]["brand"] = "GPT"
             return merged
         except Exception:
             pass
@@ -136,8 +153,8 @@ def save_state(state: Dict[str, Any]) -> None:
 
 
 @contextmanager
-def serial_lock(timeout: float = 25.0):
-    fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
+def _file_lock(lock_path: str, timeout: float = 25.0):
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
     deadline = time.monotonic() + timeout
     acquired = False
     try:
@@ -148,8 +165,8 @@ def serial_lock(timeout: float = 25.0):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("等待 A210C 串口锁超时")
-                time.sleep(0.1)
+                    raise TimeoutError(f"等待文件锁超时: {lock_path}")
+                time.sleep(0.05)
         yield
     finally:
         if acquired:
@@ -157,10 +174,121 @@ def serial_lock(timeout: float = 25.0):
         os.close(fd)
 
 
+@contextmanager
+def serial_lock(timeout: float = 25.0):
+    with _file_lock(LOCK_PATH, timeout=timeout):
+        yield
+
+
+@contextmanager
+def state_lock(timeout: float = 5.0):
+    with _file_lock(STATE_LOCK_PATH, timeout=timeout):
+        yield
+
+
 def wake_screen(dev: A210CClient) -> None:
     """从真正硬件熄屏唤醒：重新打开自定义屏保并恢复 100% 亮度"""
     dev.set_screensaver_switch(True)
     dev.set_brightness(100)
+
+
+def order_providers(providers: List[str]) -> List[str]:
+    """固定展示顺序：GPT (codex) -> Gemini (antigravity) -> Claude -> 其它"""
+    rank = {p: idx for idx, p in enumerate(PROVIDER_DISPLAY_ORDER)}
+    seen = set()
+    unique: List[str] = []
+    for p in providers:
+        ps = str(p or "").strip()
+        if ps and ps not in seen:
+            seen.add(ps)
+            unique.append(ps)
+    return sorted(unique, key=lambda p: (rank.get(p, len(PROVIDER_DISPLAY_ORDER)), unique.index(p)))
+
+
+def _latest_mtime(pattern: str) -> float:
+    latest = 0.0
+    for path in glob.glob(os.path.expanduser(pattern), recursive=True):
+        try:
+            mt = os.path.getmtime(path)
+            if mt > latest:
+                latest = mt
+        except OSError:
+            continue
+    return latest
+
+
+def get_provider_last_active(provider: str, state: Dict[str, Any]) -> float:
+    """综合 Hook 记录、最近任务时间与本地会话文件 mtime，返回最近一次活动时间戳"""
+    last_ts = float(state.get("provider_last_active", {}).get(provider, 0) or 0)
+    for t in state.get("tasks", []):
+        if t.get("source") == provider:
+            last_ts = max(last_ts, float(t.get("updated_at", 0) or 0))
+
+    if provider == "codex":
+        last_ts = max(last_ts, _latest_mtime("~/.codex/sessions/**/*.jsonl"))
+    elif provider == "antigravity":
+        for p in (
+            "~/.gemini/antigravity/conversation_summaries.db",
+            "~/.gemini/antigravity/conversation_summaries.db-wal",
+        ):
+            ep = os.path.expanduser(p)
+            if os.path.exists(ep):
+                try:
+                    last_ts = max(last_ts, os.path.getmtime(ep))
+                except OSError:
+                    pass
+    elif provider == "claude":
+        last_ts = max(last_ts, _latest_mtime("~/.claude/projects/**/*.jsonl"))
+
+    return last_ts
+
+
+def is_provider_active(
+    provider: str,
+    state: Dict[str, Any],
+    now: Optional[float] = None,
+    window_sec: Optional[int] = None,
+) -> bool:
+    enabled = state.get("providers") or [state.get("ai", "antigravity")]
+    if provider not in enabled:
+        return False
+    cur_now = time.time() if now is None else float(now)
+    win = int(window_sec if window_sec is not None else state.get("active_window_sec", ACTIVE_WINDOW_SEC))
+    last_ts = get_provider_last_active(provider, state)
+    return last_ts > 0 and (cur_now - last_ts) <= win
+
+
+def get_active_providers(
+    state: Dict[str, Any],
+    now: Optional[float] = None,
+    window_sec: Optional[int] = None,
+) -> List[str]:
+    ordered = order_providers(state.get("providers") or [state.get("ai", "antigravity")])
+    return [p for p in ordered if is_provider_active(p, state, now=now, window_sec=window_sec)]
+
+
+def filter_active_tasks(
+    state: Dict[str, Any],
+    active_providers: Optional[List[str]] = None,
+    now: Optional[float] = None,
+    window_sec: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    cur_now = time.time() if now is None else float(now)
+    win = int(window_sec if window_sec is not None else state.get("active_window_sec", ACTIVE_WINDOW_SEC))
+    allowed = set(
+        active_providers
+        if active_providers is not None
+        else (state.get("providers") or [state.get("ai", "antigravity")])
+    )
+    filtered: List[Dict[str, Any]] = []
+    for t in state.get("tasks", []):
+        src = t.get("source") or "antigravity"
+        updated_at = float(t.get("updated_at", 0) or 0)
+        if src in allowed and updated_at > 0 and (cur_now - updated_at) <= win:
+            filtered.append(t)
+        if len(filtered) >= 3:
+            break
+    return filtered
 
 
 def update_task_list(
@@ -170,12 +298,14 @@ def update_task_list(
     status: str,
     source: str = "antigravity",
 ) -> List[Dict[str, Any]]:
-    """按 Agent/会话 ID 追踪最近 3 个活跃 Agent（同一工作区多并发 Agent 互不覆盖）"""
+    """按 Agent/会话 ID 追踪最近活跃 Agent（同一工作区多并发 Agent 互不覆盖）"""
+    now_ts = int(time.time())
     name = clean_project_name(label)
     tid = (task_id or name).strip()
     tasks = [t for t in state.get("tasks", []) if t.get("id", t.get("project")) != tid]
-    tasks.insert(0, {"id": tid, "project": name, "status": status, "source": source, "updated_at": int(time.time())})
-    state["tasks"] = tasks[:3]
+    tasks.insert(0, {"id": tid, "project": name, "status": status, "source": source, "updated_at": now_ts})
+    state["tasks"] = tasks[:8]
+    state.setdefault("provider_last_active", {})[source] = now_ts
     return state["tasks"]
 
 
@@ -532,10 +662,14 @@ def cmd_init(ai: Optional[str], brand: Optional[str], providers_arg: Optional[st
     elif brand:
         state["brand"] = brand
 
-    providers = state.get("providers") or ["antigravity"]
+    providers = order_providers(state.get("providers") or ["antigravity"])
+    state["providers"] = providers
     results = _fetch_all_providers_parallel(providers, state, timeout=12.0)
     _apply_provider_results(state, results)
     save_state(state)
+
+    active_pvs = get_active_providers(state)
+    display_pvs = active_pvs or providers
 
     port = find_a210c_port()
     with serial_lock(), A210CClient(port) as dev:
@@ -555,12 +689,13 @@ def cmd_init(ai: Optional[str], brand: Optional[str], providers_arg: Optional[st
         for pv in providers:
             jpg = render_provider_quota_jpg(pv, state)
             crc_val = upload_and_replace_slot(dev, state["quotas"][pv], "crc", jpg, force=True)
-            if first_crc is None:
+            if pv == display_pvs[0]:
                 first_crc = crc_val
             if pv == providers[0]:
                 state["quota_crc"] = crc_val
 
-        radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=True)
+        radar_tasks = filter_active_tasks(state, active_pvs or providers)
+        radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(radar_tasks, state["brand"]), force=True)
 
         if first_crc:
             time.sleep(0.1)
@@ -576,9 +711,10 @@ def cmd_init(ai: Optional[str], brand: Optional[str], providers_arg: Optional[st
         summary_parts = []
         for pv in providers:
             e = state["quotas"].get(pv, {})
-            summary_parts.append(f"{e.get('brand', pv)}(5H={e.get('five_hour_pct')}%,WK={e.get('weekly_pct')}%)")
+            act_mark = "*" if pv in active_pvs else "-"
+            summary_parts.append(f"{e.get('brand', pv)}[{act_mark}](5H={e.get('five_hour_pct')}%,WK={e.get('weekly_pct')}%)")
         print(
-            f"初始化完成！providers={providers} -> {' | '.join(summary_parts)}, "
+            f"初始化完成！providers={providers} (active={active_pvs}) -> {' | '.join(summary_parts)}, "
             f"radar=0x{radar_crc or 0:04X}, 槽位占用={carousel['count'] if carousel else '?'}/8"
         )
     schedule_sleep_timer(state["activity_seq"], idle_sec)
@@ -586,13 +722,16 @@ def cmd_init(ai: Optional[str], brand: Optional[str], providers_arg: Optional[st
 
 def cmd_sync(idle_sec: float) -> None:
     state = load_state()
-    providers = state.get("providers") or [state.get("ai", "antigravity")]
+    providers = order_providers(state.get("providers") or [state.get("ai", "antigravity")])
     results = _fetch_all_providers_parallel(providers, state, timeout=12.0)
     if not results:
         print("未能拉取到任何平台的实时额度")
         return
     _apply_provider_results(state, results)
     save_state(state)
+
+    active_pvs = get_active_providers(state)
+    display_pvs = active_pvs or providers
 
     port = find_a210c_port()
     with serial_lock(), A210CClient(port) as dev:
@@ -603,7 +742,7 @@ def cmd_sync(idle_sec: float) -> None:
         for pv in providers:
             jpg = render_provider_quota_jpg(pv, state)
             crc_val = upload_and_replace_slot(dev, state["quotas"][pv], "crc", jpg, force=False)
-            if first_crc is None:
+            if pv == display_pvs[0]:
                 first_crc = crc_val
         if first_crc:
             time.sleep(0.1)
@@ -655,64 +794,376 @@ def resolve_agent_label(conv_id: str, fallback_project: str) -> str:
     return clean_project_name(fallback_project)
 
 
-def cmd_working(project: str = "AI", task_id: str = "", source: str = "antigravity", hold_sec: float = 3.0) -> None:
+def is_runner_alive() -> bool:
+    fd = os.open(RUNNER_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
     try:
-        port = find_a210c_port()
-    except FileNotFoundError:
-        return
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
 
+
+def ensure_runner_started() -> None:
+    if not is_runner_alive():
+        spawn_bg(["run-queue"])
+
+
+def enqueue_event(
+    project: str,
+    status: str = "done",
+    task_id: str = "",
+    source: str = "antigravity",
+    hold_sec: float = 8.0,
+    quota_sec: float = 6.0,
+    idle_sec: float = 120.0,
+) -> None:
+    if source == "codex":
+        clean_name = clean_project_name(fetch_codex_title(task_id) or project)
+    else:
+        clean_name = resolve_agent_label(task_id, project)
+    tid = task_id or clean_name
+
+    with state_lock():
+        state = load_state()
+        update_task_list(state, tid, clean_name, status, source=source)
+        state["turn_working_shown"] = False
+        if state.get("on_air_active"):
+            save_state(state)
+            return
+
+        events = [e for e in state.get("pending_events", []) if e.get("task_id") != tid]
+        events.append(
+            {
+                "task_id": tid,
+                "project": clean_name,
+                "status": status,
+                "source": source,
+                "hold_sec": float(hold_sec),
+                "quota_sec": float(quota_sec),
+                "idle_sec": float(idle_sec),
+                "ts": time.time(),
+            }
+        )
+        state["pending_events"] = events
+        state["pending_working"] = False
+        save_state(state)
+
+
+def enqueue_working(project: str = "AI", task_id: str = "", source: str = "antigravity") -> bool:
     label = resolve_agent_label(task_id, project)
     tid = task_id or label
-    my_seq = None
+    with state_lock():
+        state = load_state()
+        existing = next((t for t in state.get("tasks", []) if t.get("id", t.get("project")) == tid), None)
+        if existing and existing.get("status") == "working":
+            state.setdefault("provider_last_active", {})[source] = int(time.time())
+            save_state(state)
+            return False
+
+        update_task_list(state, tid, label, "working", source=source)
+        # 若当前正在播放完成队列或 ON AIR，只静默更新雷达数据，不打断当前屏幕
+        if state.get("on_air_active") or state.get("pending_events") or is_runner_alive():
+            save_state(state)
+            return False
+
+        state["pending_working"] = True
+        save_state(state)
+        return True
+
+
+def _sleep_interruptible(sec: float) -> bool:
+    """分段休眠；若期间出现新 pending_events 或 on_air_active，提前返回 True"""
+    deadline = time.monotonic() + max(0.0, sec)
+    while time.monotonic() < deadline:
+        time.sleep(min(0.4, max(0.0, deadline - time.monotonic())))
+        st = load_state()
+        if st.get("pending_events") or st.get("on_air_active"):
+            return True
+    return False
+
+
+def cmd_run_queue(coalesce_sec: float = 1.5) -> None:
+    fd = os.open(RUNNER_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
+    acquired = False
     try:
-        with serial_lock(timeout=5.0), A210CClient(port) as dev:
-            state = load_state()
-            active_working_ids = {t.get("id") for t in state.get("tasks", []) if t.get("status") == "working"}
-            if state.get("on_air_active") or tid in active_working_ids:
-                return
-            dev.send_heartbeat()
-            time.sleep(0.05)
-            wake_screen(dev)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            return
 
-            update_task_list(state, tid, label, "working", source=source)
-            radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=False)
+        final_seq: Optional[int] = None
+        final_idle: float = 120.0
 
-            if radar_crc:
-                time.sleep(0.1)
-                dev.set_screensaver_by_crc(radar_crc)
-                state["current_screen"] = "working"
-                state["turn_working_shown"] = True
-                state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
-                my_seq = state["activity_seq"]
+        while True:
+            with state_lock():
+                st_check = load_state()
+                has_ev = bool(st_check.get("pending_events"))
+                has_wk = bool(st_check.get("pending_working"))
+
+            if not has_ev and not has_wk:
+                break
+
+            if has_ev and coalesce_sec > 0:
+                time.sleep(coalesce_sec)
+
+            with state_lock():
+                state = load_state()
+                events = list(state.get("pending_events") or [])
+                want_working = bool(state.get("pending_working", False))
+                state["pending_events"] = []
+                state["pending_working"] = False
                 save_state(state)
-                log(f"Agent [{tid[:8]}:{label}] 开始 -> 展示雷达 0x{radar_crc:04X} ({hold_sec}s)")
-    except Exception as e:
-        log(f"working 异常: {e}")
-        return
 
-    if my_seq is None:
-        return
+            if state.get("on_air_active") or (not events and not want_working):
+                continue
 
-    time.sleep(max(0.5, hold_sec))
-    state = load_state()
-    if int(state.get("activity_seq", 0)) != my_seq or state.get("on_air_active"):
-        return
-    try:
-        with serial_lock(timeout=5.0), A210CClient(port) as dev:
-            state = load_state()
-            if int(state.get("activity_seq", 0)) != my_seq or state.get("on_air_active"):
+            try:
+                port = find_a210c_port()
+            except FileNotFoundError:
                 return
-            dev.send_heartbeat()
-            time.sleep(0.05)
-            first_pv = (state.get("providers") or ["antigravity"])[0]
-            q_crc = state.get("quotas", {}).get(first_pv, {}).get("crc") or state.get("quota_crc")
-            if q_crc:
-                dev.set_screensaver_by_crc(q_crc)
-                state["current_screen"] = "quota"
-                save_state(state)
-                log(f"雷达 3s 结束 -> 切回额度页 0x{q_crc:04X}")
-    except Exception as e:
-        log(f"working 切回额度异常: {e}")
+
+            if not events and want_working:
+                try:
+                    with serial_lock(timeout=10.0), A210CClient(port) as dev:
+                        dev.send_heartbeat()
+                        time.sleep(0.05)
+                        wake_screen(dev)
+                        with state_lock():
+                            state = load_state()
+                            active_pvs = get_active_providers(state)
+                            radar_tasks = filter_active_tasks(state, active_pvs or state.get("providers"))
+                            radar_crc = upload_and_replace_slot(
+                                dev,
+                                state,
+                                "radar_crc",
+                                render_radar_card(radar_tasks, state["brand"]),
+                                force=False,
+                            )
+                            if radar_crc:
+                                time.sleep(0.1)
+                                dev.set_screensaver_by_crc(radar_crc)
+                                state["current_screen"] = "radar"
+                                state["turn_working_shown"] = True
+                                state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
+                                final_seq = state["activity_seq"]
+                                final_idle = 120.0
+                                save_state(state)
+                                log(f"工作开始 -> 静默切至统一 Tasks 雷达 0x{radar_crc:04X}")
+                except Exception as e:
+                    log(f"working 队列异常: {e}")
+                continue
+
+            # 分支 A：按状态优先级分组（同状态多任务合并为一张卡）
+            status_order = ["error", "waiting", "pending", "done"]
+            grouped: List[tuple] = []
+            for st_name in status_order:
+                grp = [e for e in events if e.get("status") == st_name]
+                if grp:
+                    grouped.append((st_name, grp))
+
+            active_pvs = get_active_providers(state)
+            if not active_pvs:
+                ev_sources = order_providers([e.get("source", "antigravity") for e in events])
+                active_pvs = [p for p in ev_sources if p in (state.get("providers") or ev_sources)] or ev_sources
+
+            live_results: Dict[str, Dict[str, Any]] = {}
+
+            def _fetch_worker(pvs=list(active_pvs), st_snapshot=dict(state)):
+                res = _fetch_all_providers_parallel(pvs, st_snapshot, timeout=10.0)
+                live_results.update(res)
+
+            t_fetch = threading.Thread(target=_fetch_worker, daemon=True)
+            t_fetch.start()
+
+            quota_sec = max((float(e.get("quota_sec", 6.0)) for e in events), default=6.0)
+            final_idle = max((float(e.get("idle_sec", 120.0)) for e in events), default=120.0)
+
+            try:
+                with serial_lock(timeout=35.0), A210CClient(port) as dev:
+                    dev.send_heartbeat()
+                    time.sleep(0.06)
+                    wake_screen(dev)
+                    time.sleep(0.15)
+
+                    prev_card_crc: Optional[int] = None
+                    radar_crc: Optional[int] = state.get("radar_crc")
+                    synced_once = False
+
+                    for st_name, grp in grouped:
+                        projects: List[str] = []
+                        seen_p = set()
+                        for ev in grp:
+                            pn = clean_project_name(str(ev.get("project") or "AI"))
+                            if pn not in seen_p:
+                                seen_p.add(pn)
+                                projects.append(pn)
+
+                        hold_sec = max((float(ev.get("hold_sec", 8.0)) for ev in grp), default=8.0)
+                        card_jpg = render_status_card(projects, status=st_name)
+                        ok_card, card_crc, _ = dev.push_screensaver(card_jpg)
+                        if not ok_card:
+                            time.sleep(0.45)
+                            ok_card, card_crc, _ = dev.push_screensaver(card_jpg)
+                        t_card = time.monotonic()
+
+                        if ok_card:
+                            time.sleep(0.1)
+                            dev.set_screensaver_by_crc(card_crc)
+                            with state_lock():
+                                state = load_state()
+                                state["current_screen"] = "status"
+                                state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
+                                save_state(state)
+                            log(f"阶段1: 合并显示 [{st_name}] {projects} 0x{card_crc:04X} ({hold_sec:.1f}s)")
+                            time.sleep(0.25)
+                            if prev_card_crc and prev_card_crc != card_crc:
+                                protected = {state.get("radar_crc")} | {
+                                    state.get("quotas", {}).get(p, {}).get("crc")
+                                    for p in (state.get("providers") or [])
+                                }
+                                if prev_card_crc not in protected:
+                                    dev.delete_screensaver_by_crc(prev_card_crc)
+                            prev_card_crc = card_crc
+                            time.sleep(0.2)
+                        else:
+                            log(f"阶段1: 状态卡上传失败 [{st_name}] {projects}")
+
+                        if not synced_once:
+                            synced_once = True
+                            t_fetch.join(timeout=max(0.5, hold_sec - 2.0))
+                            with state_lock():
+                                state = load_state()
+                                if live_results:
+                                    _apply_provider_results(state, live_results)
+                                active_pvs = get_active_providers(state)
+                                for pv in active_pvs:
+                                    jpg = render_provider_quota_jpg(pv, state)
+                                    upload_and_replace_slot(dev, state["quotas"][pv], "crc", jpg, force=False)
+                                radar_tasks = filter_active_tasks(state, active_pvs or state.get("providers"))
+                                radar_crc = upload_and_replace_slot(
+                                    dev,
+                                    state,
+                                    "radar_crc",
+                                    render_radar_card(radar_tasks, state["brand"]),
+                                    force=False,
+                                )
+                                save_state(state)
+
+                        remain = hold_sec - (time.monotonic() - t_card)
+                        if remain > 0:
+                            time.sleep(remain)
+
+                    # 若状态卡展示期间又有新任务完成，先继续合并下一轮，跳过中间额度轮播
+                    if load_state().get("pending_events"):
+                        if prev_card_crc:
+                            protected = {radar_crc} | {
+                                load_state().get("quotas", {}).get(p, {}).get("crc")
+                                for p in (load_state().get("providers") or [])
+                            }
+                            if radar_crc:
+                                dev.set_screensaver_by_crc(radar_crc)
+                                time.sleep(0.25)
+                            if prev_card_crc not in protected:
+                                dev.delete_screensaver_by_crc(prev_card_crc)
+                        continue
+
+                    # 阶段2：固定顺序展示活跃平台额度页（GPT -> Gemini，超过 30 分钟无活动自动跳过）
+                    state = load_state()
+                    active_pvs = get_active_providers(state)
+                    interrupted = False
+                    switched_away = False
+
+                    for idx, pv in enumerate(active_pvs):
+                        state = load_state()
+                        if state.get("on_air_active") or state.get("pending_events"):
+                            interrupted = True
+                            break
+                        q_crc = state.get("quotas", {}).get(pv, {}).get("crc")
+                        if q_crc:
+                            dev.set_screensaver_by_crc(q_crc)
+                            switched_away = True
+                            with state_lock():
+                                state = load_state()
+                                state["current_screen"] = "quota"
+                                save_state(state)
+                            log(f"阶段2.{idx + 1}: 展示 {pv} 额度页 0x{q_crc:04X} ({quota_sec:.1f}s)")
+
+                        if idx == 0 and prev_card_crc:
+                            time.sleep(0.25)
+                            protected = {radar_crc} | {
+                                state.get("quotas", {}).get(p, {}).get("crc")
+                                for p in (state.get("providers") or [])
+                            }
+                            if prev_card_crc not in protected:
+                                dev.delete_screensaver_by_crc(prev_card_crc)
+                            prev_card_crc = None
+                            if quota_sec > 0.3:
+                                if _sleep_interruptible(quota_sec - 0.25):
+                                    interrupted = True
+                                    break
+                        elif quota_sec > 0:
+                            if _sleep_interruptible(quota_sec):
+                                interrupted = True
+                                break
+
+                    if interrupted:
+                        if prev_card_crc and not switched_away and radar_crc:
+                            dev.set_screensaver_by_crc(radar_crc)
+                            time.sleep(0.25)
+                            protected = {radar_crc} | {
+                                load_state().get("quotas", {}).get(p, {}).get("crc")
+                                for p in (load_state().get("providers") or [])
+                            }
+                            if prev_card_crc not in protected:
+                                dev.delete_screensaver_by_crc(prev_card_crc)
+                        continue
+
+                    # 阶段3：切回统一多 AI 状态雷达并刷新 2 分钟熄屏序列号
+                    with state_lock():
+                        state = load_state()
+                        if not state.get("on_air_active") and not state.get("pending_events"):
+                            active_pvs = get_active_providers(state)
+                            radar_tasks = filter_active_tasks(state, active_pvs or state.get("providers"))
+                            radar_crc = upload_and_replace_slot(
+                                dev,
+                                state,
+                                "radar_crc",
+                                render_radar_card(radar_tasks, state["brand"]),
+                                force=False,
+                            )
+                            if radar_crc:
+                                dev.set_screensaver_by_crc(radar_crc)
+                                log(f"阶段3: 展示统一 Tasks 雷达页 0x{radar_crc:04X}")
+                            if prev_card_crc:
+                                time.sleep(0.25)
+                                protected = {radar_crc} | {
+                                    state.get("quotas", {}).get(p, {}).get("crc")
+                                    for p in (state.get("providers") or [])
+                                }
+                                if prev_card_crc not in protected:
+                                    dev.delete_screensaver_by_crc(prev_card_crc)
+                            state["current_screen"] = "radar"
+                            state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
+                            final_seq = state["activity_seq"]
+                            save_state(state)
+            except Exception as e:
+                log(f"队列播报异常: {e}")
+
+        if final_seq is not None and final_idle > 0:
+            schedule_sleep_timer(final_seq, final_idle)
+    finally:
+        if acquired:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def cmd_working(project: str = "AI", task_id: str = "", source: str = "antigravity", hold_sec: float = 3.0) -> None:
+    if enqueue_working(project=project, task_id=task_id, source=source) and not is_runner_alive():
+        cmd_run_queue(coalesce_sec=0.3)
 
 
 def cmd_sleep_after(expected_seq: int, delay_sec: float = 120.0) -> None:
@@ -747,116 +1198,17 @@ def cmd_notify(
     quota_sec: float = 6.0,
     idle_sec: float = 120.0,
 ) -> None:
-    """
-    方案 A 完整流转：
-    1) 状态卡 (hold_sec) —— 期间后台并行拉取各平台最新额度并更新槽位
-    2) 按顺序轮切各平台额度页 (优先展示触发本次任务的平台，每页 quota_sec)
-    3) 展示统一多 AI 状态雷达，并启动 2 分钟真正硬件熄屏倒计时
-    """
-    if source == "codex":
-        clean_name = clean_project_name(fetch_codex_title(task_id) or project)
-    else:
-        clean_name = resolve_agent_label(task_id, project)
-    tid = task_id or clean_name
-
-    try:
-        port = find_a210c_port()
-    except FileNotFoundError:
-        return
-
-    init_state = load_state()
-    if init_state.get("on_air_active"):
-        update_task_list(init_state, tid, clean_name, status, source=source)
-        init_state["turn_working_shown"] = False
-        save_state(init_state)
-        return
-
-    providers = init_state.get("providers") or [source]
-    live_results: Dict[str, Dict[str, Any]] = {}
-
-    def _fetch_worker():
-        res = _fetch_all_providers_parallel(providers, init_state, timeout=10.0)
-        live_results.update(res)
-
-    t_fetch = threading.Thread(target=_fetch_worker, daemon=True)
-    t_fetch.start()
-
-    final_seq = None
-    try:
-        with serial_lock(timeout=40.0), A210CClient(port) as dev:
-            dev.send_heartbeat()
-            time.sleep(0.06)
-            wake_screen(dev)
-
-            state = load_state()
-            update_task_list(state, tid, clean_name, status, source=source)
-            state["turn_working_shown"] = False
-
-            # 1) 展示卡通状态卡
-            card_jpg = render_status_card(clean_name, status=status)
-            ok_card, card_crc, _ = dev.push_screensaver(card_jpg)
-            t_card = time.monotonic()
-            if ok_card:
-                time.sleep(0.1)
-                dev.set_screensaver_by_crc(card_crc)
-                state["current_screen"] = "status"
-                state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
-                save_state(state)
-                log(f"阶段1: 显示 [{source}/{status}] {clean_name!r} (id={tid[:8]}) 0x{card_crc:04X} ({hold_sec}s)")
-                time.sleep(0.45)
-
-            # 状态卡展示期间：更新雷达槽位 + 等待各平台额度并更新对应槽位
-            radar_crc = upload_and_replace_slot(dev, state, "radar_crc", render_radar_card(state["tasks"], state["brand"]), force=False)
-            t_fetch.join(timeout=max(0.5, hold_sec - 2.0))
-            if live_results:
-                _apply_provider_results(state, live_results)
-            for pv in providers:
-                jpg = render_provider_quota_jpg(pv, state)
-                upload_and_replace_slot(dev, state["quotas"][pv], "crc", jpg, force=False)
-            save_state(state)
-
-            remain_card = hold_sec - (time.monotonic() - t_card)
-            if remain_card > 0:
-                time.sleep(remain_card)
-
-            # 清理临时状态卡前先把画面切到第一页额度
-            ordered_pvs = ([source] if source in providers else []) + [p for p in providers if p != source]
-
-            for idx, pv in enumerate(ordered_pvs):
-                state = load_state()
-                if state.get("on_air_active") or state.get("current_screen") == "working":
-                    break
-                q_crc = state.get("quotas", {}).get(pv, {}).get("crc")
-                if q_crc:
-                    dev.set_screensaver_by_crc(q_crc)
-                    state["current_screen"] = "quota"
-                    save_state(state)
-                    log(f"阶段2.{idx+1}: 展示 {pv} 额度页 0x{q_crc:04X} ({quota_sec}s)")
-                if idx == 0 and ok_card:
-                    time.sleep(0.25)
-                    protected = {radar_crc} | {state.get("quotas", {}).get(p, {}).get("crc") for p in providers}
-                    if card_crc not in protected:
-                        dev.delete_screensaver_by_crc(card_crc)
-                    if quota_sec > 0.3:
-                        time.sleep(quota_sec - 0.25)
-                elif quota_sec > 0:
-                    time.sleep(quota_sec)
-
-            # 3) 切回统一多 AI 状态雷达并启动 2 分钟硬件熄屏倒计时
-            state = load_state()
-            if not state.get("on_air_active") and state.get("current_screen") != "working":
-                if radar_crc:
-                    dev.set_screensaver_by_crc(radar_crc)
-                    log(f"阶段3: 展示雷达页 0x{radar_crc:04X}")
-                state["current_screen"] = "radar"
-                state["activity_seq"] = int(state.get("activity_seq", 0)) + 1
-                final_seq = state["activity_seq"]
-                save_state(state)
-    except Exception as e:
-        log(f"通知异常: {e}")
-
-    if final_seq is not None and idle_sec > 0:
-        schedule_sleep_timer(final_seq, idle_sec)
+    enqueue_event(
+        project=project,
+        status=status,
+        task_id=task_id,
+        source=source,
+        hold_sec=hold_sec,
+        quota_sec=quota_sec,
+        idle_sec=idle_sec,
+    )
+    if not is_runner_alive():
+        cmd_run_queue(coalesce_sec=0.8)
 
 
 def cmd_on_air(app_name: str = "飞书会议", off: bool = False, idle_sec: float = 120.0) -> None:
@@ -1010,11 +1362,9 @@ def cmd_hook_working() -> None:
         sys.stdout.write("{}\n")
         sys.stdout.flush()
         return
-    state = load_state()
-    active_working_ids = {t.get("id") for t in state.get("tasks", []) if t.get("status") == "working"}
-    if not state.get("on_air_active") and (tid not in active_working_ids if tid else not state.get("turn_working_shown")):
-        proj = resolve_project_name(payload)
-        spawn_bg(["working", "--project", proj, "--task-id", tid, "--source", "antigravity", "--hold", "3"])
+    proj = resolve_project_name(payload)
+    if enqueue_working(project=proj, task_id=tid, source="antigravity"):
+        ensure_runner_started()
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
@@ -1027,7 +1377,16 @@ def cmd_hook_waiting(hold_sec: float = 12.0, idle_sec: float = 120.0) -> None:
         sys.stdout.flush()
         return
     proj = resolve_project_name(payload)
-    spawn_bg(["notify", "--project", proj, "--task-id", tid, "--source", "antigravity", "--status", "waiting", "--hold", str(hold_sec), "--quota-sec", "6", "--idle", str(idle_sec)])
+    enqueue_event(
+        project=proj,
+        status="waiting",
+        task_id=tid,
+        source="antigravity",
+        hold_sec=hold_sec,
+        quota_sec=6.0,
+        idle_sec=idle_sec,
+    )
+    ensure_runner_started()
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
@@ -1064,7 +1423,16 @@ def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 6.0, idle_sec: float
 
     if status:
         proj = resolve_project_name(payload)
-        spawn_bg(["notify", "--project", proj, "--task-id", tid, "--source", "antigravity", "--status", status, "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
+        enqueue_event(
+            project=proj,
+            status=status,
+            task_id=tid,
+            source="antigravity",
+            hold_sec=hold_sec,
+            quota_sec=quota_sec,
+            idle_sec=idle_sec,
+        )
+        ensure_runner_started()
 
     sys.stdout.write("{}\n")
     sys.stdout.flush()
@@ -1086,7 +1454,16 @@ def cmd_hook_codex(json_args: Optional[List[str]] = None, hold_sec: float = 8.0,
 
     proj = resolve_project_name(payload)
     tid = extract_task_id(payload)
-    spawn_bg(["notify", "--project", proj, "--task-id", tid, "--source", "codex", "--status", "done", "--hold", str(hold_sec), "--quota-sec", str(quota_sec), "--idle", str(idle_sec)])
+    enqueue_event(
+        project=proj,
+        status="done",
+        task_id=tid,
+        source="codex",
+        hold_sec=hold_sec,
+        quota_sec=quota_sec,
+        idle_sec=idle_sec,
+    )
+    ensure_runner_started()
 
 
 def main():
@@ -1154,6 +1531,9 @@ def main():
     p_hc.add_argument("--quota-sec", type=float, default=6.0)
     p_hc.add_argument("--idle", type=float, default=120.0)
 
+    p_rq = sub.add_parser("run-queue", help="内部使用：单例聚合队列播报执行器")
+    p_rq.add_argument("--coalesce", type=float, default=1.5)
+
     args = parser.parse_args()
     if args.cmd == "init":
         cmd_init(args.ai, args.brand, args.providers, args.idle)
@@ -1179,6 +1559,8 @@ def main():
         cmd_hook_stop(args.hold, args.quota_sec, args.idle)
     elif args.cmd == "hook-codex":
         cmd_hook_codex(args.payload, args.hold, args.quota_sec, args.idle)
+    elif args.cmd == "run-queue":
+        cmd_run_queue(args.coalesce)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import math
 import os
 import re
 import time
-from typing import Tuple
+from typing import List, Tuple, Union
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -126,17 +126,113 @@ def draw_cheeks(draw: ImageDraw.ImageDraw, cx: int, cy: int, spread: int, rx: in
         draw.ellipse([cx + dx - rx, cy - ry, cx + dx + rx, cy + ry], fill=col)
 
 
-def render_status_card(project_name: str, status: str = "done") -> bytes:
-    """居中画报式状态卡片：done (已完成) / waiting (等你决定) / error (出错了)"""
+def _truncate_to_width(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
+    tb = draw.textbbox((0, 0), text, font=font)
+    if (tb[2] - tb[0]) <= max_w:
+        return text
+    cur = text
+    while len(cur) > 2:
+        cur = cur[:-1]
+        cand = cur + "…"
+        cb = draw.textbbox((0, 0), cand, font=font)
+        if (cb[2] - cb[0]) <= max_w:
+            return cand
+    return cur + "…"
+
+
+def _split_names_two_lines(draw: ImageDraw.ImageDraw, names: List[str], font, max_w: int) -> Tuple[str, str]:
+    """优先按顿号切分，保证两行长度尽量平衡且每行不超宽"""
+    best_idx = 1
+    best_diff = 10**9
+    for idx in range(1, len(names)):
+        l1 = "、".join(names[:idx]) + "、"
+        l2 = "、".join(names[idx:])
+        w1 = draw.textbbox((0, 0), l1, font=font)[2]
+        w2 = draw.textbbox((0, 0), l2, font=font)[2]
+        diff = abs(w1 - w2)
+        if diff < best_diff:
+            best_diff = diff
+            best_idx = idx
+    line1 = _truncate_to_width(draw, "、".join(names[:best_idx]) + "、", font, max_w)
+    line2 = _truncate_to_width(draw, "、".join(names[best_idx:]), font, max_w)
+    return line1, line2
+
+
+def render_status_card(project_name: Union[str, List[str]], status: str = "done") -> bytes:
+    """居中画报式状态卡片：支持单任务或同状态多任务合并展示 (done / waiting / pending / error)"""
     W, H = 1280, 960
     BG = (0, 0, 0)
     TEXT_WHITE = (255, 255, 255)
     TEXT_MUTED = (146, 150, 158)
 
+    raw_list = project_name if isinstance(project_name, (list, tuple)) else [project_name]
+    names: List[str] = []
+    seen = set()
+    for item in raw_list:
+        cleaned = clean_project_name(str(item or ""))
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            names.append(cleaned)
+    if not names:
+        names = ["AI Task"]
+
+    if len(names) > 3:
+        display_names = [names[0], f"{names[1]} 等{len(names)}项"]
+    else:
+        display_names = names
+
+    merged_text = "、".join(display_names)
+    is_multi = len(display_names) >= 2
+
     img = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(img)
 
-    cx, cy, r = W // 2, 292, 186
+    # 先预判单行 vs 两行排布，以决定圆宝与底部状态坐标
+    two_line_mode = False
+    chosen_font = load_cjk_font(120)
+    line1_txt = merged_text
+    line2_txt = ""
+
+    if not is_multi:
+        max_w = W - 140
+        font_size = 152
+        while font_size >= 86:
+            chosen_font = load_cjk_font(font_size)
+            nb = draw.textbbox((0, 0), merged_text, font=chosen_font)
+            if (nb[2] - nb[0]) <= max_w:
+                break
+            font_size -= 8
+        line1_txt = _truncate_to_width(draw, merged_text, chosen_font, max_w)
+    else:
+        max_w = W - 140
+        fitted_single = False
+        for fs in range(128, 92, -8):
+            f_cand = load_cjk_font(fs)
+            nb = draw.textbbox((0, 0), merged_text, font=f_cand)
+            if (nb[2] - nb[0]) <= max_w:
+                chosen_font = f_cand
+                line1_txt = merged_text
+                fitted_single = True
+                break
+        if not fitted_single:
+            two_line_mode = True
+            max_w_2 = W - 130
+            chosen_font = load_cjk_font(72)
+            for fs in range(108, 66, -6):
+                f_cand = load_cjk_font(fs)
+                l1, l2 = _split_names_two_lines(draw, display_names, f_cand, max_w_2)
+                w1 = draw.textbbox((0, 0), l1, font=f_cand)[2]
+                w2 = draw.textbbox((0, 0), l2, font=f_cand)[2]
+                if "…" not in l1 and "…" not in l2 and w1 <= max_w_2 and w2 <= max_w_2:
+                    chosen_font = f_cand
+                    line1_txt, line2_txt = l1, l2
+                    break
+            else:
+                line1_txt, line2_txt = _split_names_two_lines(draw, display_names, chosen_font, max_w_2)
+
+    cx = W // 2
+    cy = 268 if two_line_mode else 292
+    r = 174 if two_line_mode else 186
 
     if status in ("waiting", "pending"):
         accent = (255, 176, 32)
@@ -147,13 +243,13 @@ def render_status_card(project_name: str, status: str = "done") -> bytes:
         ink = (30, 18, 4)
 
         draw_orb_body(draw, cx, cy, r, accent, hi, glow)
-        draw_curious_eyes(draw, cx + 8, cy - 12, spread=62, r=30, ink=ink, look_x=8)
-        draw_cheeks(draw, cx + 6, cy + 44, spread=100, rx=20, ry=12, col=(245, 134, 42))
-        draw.ellipse([cx - 2, cy + 40, cx + 24, cy + 66], fill=ink)
+        draw_curious_eyes(draw, cx + 8, cy - 12, spread=60, r=28, ink=ink, look_x=8)
+        draw_cheeks(draw, cx + 6, cy + 42, spread=96, rx=20, ry=12, col=(245, 134, 42))
+        draw.ellipse([cx - 2, cy + 38, cx + 24, cy + 64], fill=ink)
 
-        bx, by, br = cx + 178, cy - 146, 52
+        bx, by, br = cx + r - 8, cy - r + 40, 50
         draw.ellipse([bx - br, by - br, bx + br, by + br], fill=(42, 30, 10), outline=accent, width=6)
-        draw_centered_text(draw, bx, by, bubble_char, load_latin_font(64, bold=True), accent)
+        draw_centered_text(draw, bx, by, bubble_char, load_latin_font(62, bold=True), accent)
 
     elif status == "error":
         accent = (235, 79, 0)
@@ -163,12 +259,12 @@ def render_status_card(project_name: str, status: str = "done") -> bytes:
         ink = (36, 8, 4)
 
         draw_orb_body(draw, cx, cy, r, accent, hi, glow)
-        draw_dizzy_eyes(draw, cx, cy - 16, spread=62, size=26, ink=ink, thick=17)
-        draw.arc([cx - 34, cy + 42, cx + 34, cy + 94], start=195, end=345, fill=ink, width=14)
+        draw_dizzy_eyes(draw, cx, cy - 16, spread=60, size=25, ink=ink, thick=17)
+        draw.arc([cx - 34, cy + 40, cx + 34, cy + 92], start=195, end=345, fill=ink, width=14)
 
-        bx, by, br = cx + 178, cy - 146, 52
+        bx, by, br = cx + r - 8, cy - r + 40, 50
         draw.ellipse([bx - br, by - br, bx + br, by + br], fill=(52, 16, 8), outline=accent, width=6)
-        draw_centered_text(draw, bx, by, "!", load_latin_font(64, bold=True), (255, 148, 102))
+        draw_centered_text(draw, bx, by, "!", load_latin_font(62, bold=True), (255, 148, 102))
 
     else:
         accent = (0, 214, 143)
@@ -178,33 +274,20 @@ def render_status_card(project_name: str, status: str = "done") -> bytes:
         ink = (8, 30, 22)
 
         draw_orb_body(draw, cx, cy, r, accent, hi, glow)
-        draw_happy_eyes(draw, cx, cy - 6, spread=62, size=32, ink=ink, thick=17)
-        draw_cheeks(draw, cx, cy + 34, spread=102, rx=22, ry=12, col=(255, 140, 156))
-        draw.arc([cx - 32, cy + 18, cx + 32, cy + 68], start=18, end=162, fill=ink, width=14)
+        draw_happy_eyes(draw, cx, cy - 6, spread=60, size=30, ink=ink, thick=17)
+        draw_cheeks(draw, cx, cy + 32, spread=98, rx=22, ry=12, col=(255, 140, 156))
+        draw.arc([cx - 32, cy + 16, cx + 32, cy + 66], start=18, end=162, fill=ink, width=14)
 
-        draw_sparkle(draw, cx + 188, cy - 140, 34, (46, 204, 255))
-        draw_sparkle(draw, cx - 182, cy - 122, 22, (255, 214, 92))
+        draw_sparkle(draw, cx + r + 4, cy - r + 44, 32, (46, 204, 255))
+        draw_sparkle(draw, cx - r + 4, cy - r + 62, 22, (255, 214, 92))
 
-    name = clean_project_name(project_name)
-    max_w = W - 140
-    font_size = 152
-    while font_size >= 86:
-        f_proj = load_cjk_font(font_size)
-        nb = draw.textbbox((0, 0), name, font=f_proj)
-        if (nb[2] - nb[0]) <= max_w:
-            break
-        font_size -= 8
-
-    if (draw.textbbox((0, 0), name, font=f_proj)[2] - draw.textbbox((0, 0), name, font=f_proj)[0]) > max_w:
-        while len(name) > 4:
-            name = name[:-1]
-            cand = name + "…"
-            cb = draw.textbbox((0, 0), cand, font=f_proj)
-            if (cb[2] - cb[0]) <= max_w:
-                name = cand
-                break
-
-    draw_centered_text(draw, W // 2, 652, name, f_proj, TEXT_WHITE)
+    if two_line_mode:
+        draw_centered_text(draw, W // 2, 588, line1_txt, chosen_font, TEXT_WHITE)
+        draw_centered_text(draw, W // 2, 696, line2_txt, chosen_font, TEXT_WHITE)
+        my = 836
+    else:
+        draw_centered_text(draw, W // 2, 652, line1_txt, chosen_font, TEXT_WHITE)
+        my = 824
 
     now_str = time.strftime("%H:%M")
     f_meta_cn = load_cjk_font(52)
@@ -217,7 +300,6 @@ def render_status_card(project_name: str, status: str = "done") -> bytes:
     w_dot, gap = 24, 24
     total_w = w_dot + 18 + (b_status[2] - b_status[0]) + gap + (b_sep[2] - b_sep[0]) + gap + (b_time[2] - b_time[0])
     start_x = (W - total_w) / 2
-    my = 824
 
     draw.ellipse([start_x, my - 12, start_x + w_dot, my + 12], fill=accent)
     x = start_x + w_dot + 18
@@ -536,11 +618,16 @@ def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
         src = str(item.get("source") or "")
         c_l, c_r, label = STATUS_STYLE.get(st, STATUS_STYLE["done"])
 
-        # 左侧状态光点（codex 来源外圈带淡紫微光区分，不挤占文字空间）
+        # 左侧状态光点（外圈色环克制区分 AI 来源：GPT 星云紫 / Gemini 安克青）
         lx = 96
-        halo_col = (56, 44, 118) if src == "codex" else (c_l[0] // 5, c_l[1] // 5, c_l[2] // 5)
-        draw.ellipse([lx - 28, cy - 28, lx + 28, cy + 28], fill=halo_col)
-        draw.ellipse([lx - 15, cy - 15, lx + 15, cy + 15], fill=c_r)
+        if src == "codex":
+            halo_fill, halo_outline = (36, 28, 72), (148, 128, 255)
+        elif src == "antigravity":
+            halo_fill, halo_outline = (8, 40, 54), (0, 169, 224)
+        else:
+            halo_fill, halo_outline = (c_l[0] // 5, c_l[1] // 5, c_l[2] // 5), c_l
+        draw.ellipse([lx - 27, cy - 27, lx + 27, cy + 27], fill=halo_fill, outline=halo_outline, width=4)
+        draw.ellipse([lx - 14, cy - 14, lx + 14, cy + 14], fill=c_r)
 
         # 右侧安克风圆角胶囊（与额度页 5H / WEEK 胶囊完全同款！）
         pw = 204

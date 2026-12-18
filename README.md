@@ -4,9 +4,9 @@
 原生直连 USB CDC 串口（**零第三方串口依赖**、**零后台常驻进程**），支持 **Antigravity / Claude Code / OpenAI Codex CLI / 任意自定义 AI**。
 
 <p align="center">
+  <img src="assets/preview_quota_codex.jpg" width="130" alt="GPT 额度页" />
   <img src="assets/preview_quota.jpg" width="130" alt="Gemini 额度页" />
-  <img src="assets/preview_quota_codex.jpg" width="130" alt="Codex 额度页" />
-  <img src="assets/preview_radar.jpg" width="130" alt="多任务雷达" />
+  <img src="assets/preview_radar.jpg" width="130" alt="统一 Tasks 雷达" />
   <img src="assets/preview_done.jpg" width="130" alt="已完成" />
   <img src="assets/preview_waiting.jpg" width="130" alt="等你决定" />
   <img src="assets/preview_on_air.jpg" width="130" alt="会议中 ON AIR" />
@@ -16,18 +16,19 @@
 
 ## ✨ 特性
 
-- **多任务状态雷达（AI Radar）**：自动追踪最近 4 个活跃 AI 项目状态灯（🔵 工作中 / 🟢 已完成 / 🟠 待推进 / 🔴 出错）：
-  - **开始任务** → 展示多任务雷达（3 秒）→ 自动切回双进度条额度页；
-  - **结束任务** → 展示卡通状态卡（8 秒，并行刷新额度）→ 展示双进度条额度页（8 秒）→ 切回多任务雷达。
-- **分状态居中画报提醒**：
-  - 🟢 **已完成 (`done`)**：薄荷翠绿笑眼圆宝 + 超大项目名（自动去掉日期前缀）
+- **统一多任务状态雷达（AI Tasks）**：在一个统一 `Tasks` 视图中同时追踪 GPT 与 Gemini 等最近活跃任务（星云紫外环标识 GPT，安克青外环标识 Gemini）：
+  - **开始任务** → 若当前空闲则静默切至统一 `Tasks` 雷达页；若正在播报状态/额度则仅后台更新状态，**绝不打断或跳屏**；
+  - **结束任务** → 单例聚合队列（1.5 秒合并窗口），自动将**同一状态的多个完成任务合并为一张卡**（例如 `API Server、Web UI 已完成`），随后固定按 **GPT → Gemini** 顺序展示活跃平台额度页，最后切回统一 `Tasks` 雷达。
+- **30 分钟活跃门控**：若某个已配置的 AI 超过 30 分钟（`1800s`）无任何会话或 Hook 活动，将自动隐藏其额度页与过期任务，仅展示当前真正在使用的 AI 数据。
+- **分状态居中画报提醒（支持同状态多任务合并）**：
+  - 🟢 **已完成 (`done`)**：薄荷翠绿笑眼圆宝 + 超大项目名（自动去掉日期前缀；同状态多任务自动顿号合并并智能居中换行）
   - 🟠 **等你决定 (`waiting`)**：琥珀金好奇圆宝 + `?` 气泡（提问/审批时自动亮屏提醒）
   - 🟠 **待推进 (`pending`)**：琥珀金圆宝 + `…` 气泡（后台任务挂起等你点链接授权/填验证码/手动推进时亮屏提醒）
   - 🔴 **出错了 (`error`)**：珊瑚红 `× ×` 圆宝 + `!` 警示
-- **双平台两页轮切（支持 Antigravity + Codex 实时额度）**：
+- **双平台固定顺序轮切（支持 GPT + Gemini 实时额度）**：
+  - **OpenAI Codex (GPT)**：纯本地只读解析 `~/.codex/sessions/**/*.jsonl` 中的 `rate_limits` 与 `session_index.jsonl`（**零凭证、零网络**）；
   - **Antigravity (Gemini)**：通过官方 `agy usage --json` 自动获取 5H / Weekly 额度与重置时间；
-  - **OpenAI Codex (ChatGPT)**：纯本地只读解析 `~/.codex/sessions/**/*.jsonl` 中的 `rate_limits` 与 `session_index.jsonl`（**零凭证、零网络**）；
-  - 启用 `--providers antigravity,codex` 后，任务结束会自动依次轮切「状态卡 → 触发方额度页 (6s) → 另一平台额度页 (6s) → 统一多 AI 雷达页」，剩余额度 **低于 20%** 自动变安克告警橙（`#EB4F00`）。
+  - 启用 `--providers antigravity,codex` 后，任务结束会自动依次轮切「合并状态卡 → GPT 额度页 (6s) → Gemini 额度页 (6s) → 统一 `Tasks` 雷达页」（不活跃或未启用的平台自动跳过），剩余额度 **低于 20%** 自动变安克告警橙（`#EB4F00`）。
 - **会议中 `ON AIR` 防打扰状态牌**：支持飞书会议 / 腾讯会议 / Zoom，开会时一键或自动亮起红框 **`ON AIR · 飞书会议中`**。
 - **无操作 2 分钟真正硬件熄屏**：通过 `0x0211 00` + `0x021F 00` 触发 MCU 彻底关断 LCD 背光（零背光漏光、零常驻守护进程），下次发消息自动 `0x021F 01` 唤醒亮屏。
 
