@@ -187,9 +187,13 @@ def state_lock(timeout: float = 5.0):
 
 
 def wake_screen(dev: A210CClient) -> None:
-    """从真正硬件熄屏唤醒：重新打开自定义屏保并恢复 100% 亮度"""
+    """从硬件息屏唤醒：重置锁屏时间档位为 3h、开启自定义屏保并发送亮度变化脉冲"""
+    dev.set_lock_screen_time(5)
     dev.set_screensaver_switch(True)
+    dev.set_brightness(95)
+    time.sleep(0.06)
     dev.set_brightness(100)
+    time.sleep(0.08)
 
 
 def order_providers(providers: List[str]) -> List[str]:
@@ -267,6 +271,114 @@ def get_active_providers(
     return [p for p in ordered if is_provider_active(p, state, now=now, window_sec=window_sec)]
 
 
+def _read_codex_session_meta(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            first_line = f.readline()
+        if not first_line:
+            return None
+        obj = json.loads(first_line)
+        if obj.get("type") == "session_meta" and isinstance(obj.get("payload"), dict):
+            return obj["payload"]
+    except Exception:
+        pass
+    return None
+
+
+def is_codex_subagent(thread_id: str) -> bool:
+    if not thread_id:
+        return False
+    pattern = os.path.expanduser("~/.codex/sessions/**/*.jsonl")
+    files = sorted(glob.glob(pattern, recursive=True), key=os.path.getmtime, reverse=True)
+    for path in files[:15]:
+        if thread_id in os.path.basename(path):
+            meta = _read_codex_session_meta(path)
+            if meta and isinstance(meta.get("source"), dict) and "subagent" in meta["source"]:
+                return True
+            return False
+    return False
+
+
+def _infer_codex_status(path: str, mtime: float, now_ts: float) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            tail = f.read().decode("utf-8", errors="ignore").splitlines()
+        for line in reversed(tail):
+            if '"event_msg"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if obj.get("type") != "event_msg":
+                continue
+            ev_type = (obj.get("payload") or {}).get("type")
+            if ev_type == "task_complete":
+                return "done"
+            if ev_type == "turn_aborted":
+                return "pending"
+            if ev_type in ("task_started", "agent_message", "user_message", "item_completed", "token_count"):
+                return "working" if (now_ts - mtime) <= 180 else "done"
+    except Exception:
+        pass
+    return "working" if (now_ts - mtime) <= 180 else "done"
+
+
+def discover_recent_codex_tasks(
+    now: Optional[float] = None,
+    window_sec: int = ACTIVE_WINDOW_SEC,
+    limit: int = 5,
+) -> List[Dict[str, Any]]:
+    """纯本地只读扫描近期活跃 Codex 主会话（自动过滤 Guardian 等内部子 Agent）"""
+    cur_now = time.time() if now is None else float(now)
+    pattern = os.path.expanduser("~/.codex/sessions/**/*.jsonl")
+    files = sorted(glob.glob(pattern, recursive=True), key=os.path.getmtime, reverse=True)
+    discovered: List[Dict[str, Any]] = []
+    seen_ids = set()
+
+    for path in files:
+        try:
+            mt = os.path.getmtime(path)
+        except OSError:
+            continue
+        if (cur_now - mt) > window_sec:
+            break
+        if (cur_now - mt) < -60:
+            continue
+
+        meta = _read_codex_session_meta(path)
+        if not meta:
+            continue
+        if isinstance(meta.get("source"), dict) and "subagent" in meta["source"]:
+            continue
+
+        tid = str(meta.get("id") or "").strip()
+        if not tid or tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+
+        cwd = str(meta.get("cwd") or "").strip()
+        fallback = os.path.basename(cwd.rstrip("/")) if cwd else "GPT"
+        title = fetch_codex_title(tid) or fallback or "GPT"
+        status = _infer_codex_status(path, mt, cur_now)
+
+        discovered.append(
+            {
+                "id": tid,
+                "project": clean_project_name(title),
+                "status": status,
+                "source": "codex",
+                "updated_at": int(mt),
+            }
+        )
+        if len(discovered) >= limit:
+            break
+    return discovered
+
+
 def filter_active_tasks(
     state: Dict[str, Any],
     active_providers: Optional[List[str]] = None,
@@ -280,15 +392,25 @@ def filter_active_tasks(
         if active_providers is not None
         else (state.get("providers") or [state.get("ai", "antigravity")])
     )
-    filtered: List[Dict[str, Any]] = []
+
+    by_id: Dict[str, Dict[str, Any]] = {}
     for t in state.get("tasks", []):
         src = t.get("source") or "antigravity"
         updated_at = float(t.get("updated_at", 0) or 0)
         if src in allowed and updated_at > 0 and (cur_now - updated_at) <= win:
-            filtered.append(t)
-        if len(filtered) >= 3:
-            break
-    return filtered
+            tid = str(t.get("id") or t.get("project") or "")
+            if tid and tid not in by_id:
+                by_id[tid] = t
+
+    if "codex" in allowed:
+        for ct in discover_recent_codex_tasks(now=cur_now, window_sec=win, limit=5):
+            tid = ct["id"]
+            existing = by_id.get(tid)
+            if not existing or ct["updated_at"] >= float(existing.get("updated_at", 0) or 0):
+                by_id[tid] = ct
+
+    merged = sorted(by_id.values(), key=lambda x: float(x.get("updated_at", 0) or 0), reverse=True)
+    return merged[:3]
 
 
 def update_task_list(
@@ -676,7 +798,6 @@ def cmd_init(ai: Optional[str], brand: Optional[str], providers_arg: Optional[st
         dev.send_heartbeat()
         time.sleep(0.08)
         wake_screen(dev)
-        dev.set_lock_screen_time(0)
 
         # 清理旧版本遗留槽位
         for legacy_key in ("working_crc", "black_crc", "quota_crc"):
@@ -1452,8 +1573,10 @@ def cmd_hook_codex(json_args: Optional[List[str]] = None, hold_sec: float = 8.0,
     if not payload:
         payload = _read_stdin_json()
 
-    proj = resolve_project_name(payload)
     tid = extract_task_id(payload)
+    if tid and is_codex_subagent(tid):
+        return
+    proj = resolve_project_name(payload)
     enqueue_event(
         project=proj,
         status="done",
