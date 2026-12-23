@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anker-a210c-ai-dock"
+version = "1.0.0"
+description = "Turn the Anker Desktop USB-C Hub (A210C) screen into a live AI status, multi-provider quota, and unified task radar display."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = [
+    "Pillow>=10.0.0",
+]
+keywords = ["anker", "a210c", "usb-cdc", "ai-agent", "antigravity", "codex", "claude-code"]
+
+[project.scripts]
+anker-a210c-dock = "anker_a210c.dock:main"
+
+[project.urls]
+Homepage = "https://github.com/leeClancy/anker-a210c-ai-dock"
+Repository = "https://github.com/leeClancy/anker-a210c-ai-dock"
+
+[tool.setuptools.packages.find]
+include = ["anker_a210c*"]

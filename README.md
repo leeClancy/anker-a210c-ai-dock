@@ -81,22 +81,30 @@
 ## 🛠 通用 CLI 命令（适配任意 AI 或自定义脚本）
 
 ```bash
-# 1. 初始化 3 个常驻槽位 (working / quota / black)
+# 1. 初始化常驻槽位（支持双平台 GPT + Gemini 或自定义品牌）
+python3 -m anker_a210c.dock init --providers antigravity,codex
 python3 -m anker_a210c.dock init --ai generic --brand "Claude"
 
-# 2. 发送任务时：显示「正在工作中」3 秒后自动切回额度页
-python3 -m anker_a210c.dock working --hold 3
+# 2. 开始任务时：空闲则静默切至统一 Tasks 雷达页，播报中仅后台更新不打断
+python3 -m anker_a210c.dock working --project "MyProject" --source antigravity
 
-# 3. 弹出状态提醒（done / waiting / error），停留 10 秒后切回额度页，2 分钟无操作自动息屏
-python3 -m anker_a210c.dock notify --project "MyProject" --status done --hold 10 --idle 120
-python3 -m anker_a210c.dock notify --project "MyProject" --status waiting --hold 15 --idle 120
-python3 -m anker_a210c.dock notify --project "MyProject" --status error --hold 10 --idle 120
+# 3. 弹出状态提醒（done / waiting / pending / error）
+#    同状态多任务 1.5s 内自动合并为一张卡 -> 固定 GPT -> Gemini 展示活跃额度 -> 切回统一 Tasks 雷达 -> 2 分钟硬件熄屏
+python3 -m anker_a210c.dock notify --project "MyProject" --status done --hold 8 --quota-sec 6 --idle 120
+python3 -m anker_a210c.dock notify --project "MyProject" --status waiting --hold 12 --idle 120
+python3 -m anker_a210c.dock notify --project "MyProject" --status pending --hold 8 --idle 120
+python3 -m anker_a210c.dock notify --project "MyProject" --status error --hold 8 --idle 120
 
-# 4. 更新额度百分比与重置倒计时（任意一条 < 20% 自动变橙色）
-python3 -m anker_a210c.dock quota --5h 68 --week 45 --h-reset "2h 30m" --w-reset "4d 12h"
+# 4. 手动更新指定平台额度百分比与重置倒计时（任意一条 < 20% 自动变橙色）
+python3 -m anker_a210c.dock quota --5h 68 --week 45 --h-reset "2h 30m" --w-reset "4d 12h" --provider antigravity
 
-# 5. Antigravity 用户手动立即同步实时额度
+# 5. 立即同步所有已启用平台的实时额度
 python3 -m anker_a210c.dock sync
+
+# 6. 会议防打扰状态牌（ON AIR）
+python3 -m anker_a210c.dock on-air --app "飞书会议"
+python3 -m anker_a210c.dock on-air --off
+python3 -m anker_a210c.dock watch-meeting --interval 5
 ```
 
 ### 为 Claude / Codex 接入自定义额度数据源
@@ -115,6 +123,7 @@ python3 -m anker_a210c.dock sync
 - **画面规格**：`320 × 240` Baseline JPEG（4:4:4，≤ `65520` bytes），MCU Flash 内置 **8 个槽位**，按 **CRC-16/CCITT-FALSE** 索引
 - **核心指令**：
   - `02 38 02` / `02 38 00`：连接心跳 / 断开
+  - `02 11 <0..5>`：设置锁屏时长档位（`0=30s`、`1=1min`、`2=5min`、`3=10min`、`4=30min`、`5=3h`）
   - `02 1F <00|01>`：开关自定义屏保；`02 12 <10..100>`：设置亮度
   - `02 20 <TLV 32B>` → `0A 20 00` → `02 21 <seq:u32BE> <chunk<=55B>` → `0A 21 10 ...`：上传单张 JPEG
   - `02 19 <crc16_BE>`：按 CRC16 切换当前显示槽位
