@@ -542,6 +542,48 @@ def render_quota_card(
     return encode_baseline_jpeg(img, quality=94)
 
 
+def draw_source_badge(
+    draw: ImageDraw.ImageDraw,
+    cx: int,
+    cy: int,
+    r: int,
+    source: str,
+    fallback_col: Tuple[int, int, int],
+) -> None:
+    """绘制高辨识度 AI 来源实心圆徽章（Antigravity 安克青星芒 / GPT 星云紫花环 / Claude 暖橘星芒）"""
+    if source == "codex":
+        bg = (132, 114, 255)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=bg)
+        # 6 瓣对称花环 + 中心镂空
+        pr = max(6, int(r * 0.28))
+        orbit = int(r * 0.38)
+        for k in range(6):
+            ang = math.radians(k * 60 - 90)
+            px = cx + orbit * math.cos(ang)
+            py = cy + orbit * math.sin(ang)
+            draw.ellipse([px - pr, py - pr, px + pr, py + pr], fill=(255, 255, 255))
+        cr = max(4, int(r * 0.22))
+        draw.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=bg)
+    elif source == "antigravity":
+        bg = (0, 169, 224)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=bg)
+        draw_sparkle(draw, cx, cy, int(r * 0.68), (255, 255, 255))
+    elif source == "claude":
+        bg = (235, 130, 60)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=bg)
+        ray = int(r * 0.56)
+        w = max(4, int(r * 0.16))
+        for k in range(4):
+            ang = math.radians(k * 45)
+            dx, dy = ray * math.cos(ang), ray * math.sin(ang)
+            draw.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill=(255, 255, 255), width=w)
+    else:
+        halo = (fallback_col[0] // 5, fallback_col[1] // 5, fallback_col[2] // 5)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=halo, outline=fallback_col, width=4)
+        ir = max(8, int(r * 0.45))
+        draw.ellipse([cx - ir, cy - ir, cx + ir, cy + ir], fill=fallback_col)
+
+
 def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
     """
     与双进度条额度页 100% 统一家族设计语言的多任务状态雷达：
@@ -618,16 +660,9 @@ def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
         src = str(item.get("source") or "")
         c_l, c_r, label = STATUS_STYLE.get(st, STATUS_STYLE["done"])
 
-        # 左侧状态光点（外圈色环克制区分 AI 来源：GPT 星云紫 / Gemini 安克青）
-        lx = 96
-        if src == "codex":
-            halo_fill, halo_outline = (36, 28, 72), (148, 128, 255)
-        elif src == "antigravity":
-            halo_fill, halo_outline = (8, 40, 54), (0, 169, 224)
-        else:
-            halo_fill, halo_outline = (c_l[0] // 5, c_l[1] // 5, c_l[2] // 5), c_l
-        draw.ellipse([lx - 27, cy - 27, lx + 27, cy + 27], fill=halo_fill, outline=halo_outline, width=4)
-        draw.ellipse([lx - 14, cy - 14, lx + 14, cy + 14], fill=c_r)
+        # 左侧高辨识度 AI 来源实心圆徽章
+        lx = 102
+        draw_source_badge(draw, lx, cy, 34, src, c_r)
 
         # 右侧安克风圆角胶囊（与额度页 5H / WEEK 胶囊完全同款！）
         pw = 204
@@ -640,7 +675,7 @@ def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
 
         # 中间超大纯白项目名
         name = clean_project_name(str(item.get("project") or "AI"))
-        max_name_w = px0 - 196
+        max_name_w = px0 - 202
         nb = draw.textbbox((0, 0), name, font=f_proj)
         if (nb[2] - nb[0]) > max_name_w:
             while len(name) > 2:
@@ -651,7 +686,7 @@ def render_radar_card(tasks: list, brand: str = "Gemini") -> bytes:
                     name = cand
                     break
             nb = draw.textbbox((0, 0), name, font=f_proj)
-        draw.text((156 - nb[0], cy - (nb[3] - nb[1]) / 2 - nb[1]), name, font=f_proj, fill=TEXT_WHITE)
+        draw.text((162 - nb[0], cy - (nb[3] - nb[1]) / 2 - nb[1]), name, font=f_proj, fill=TEXT_WHITE)
 
     return encode_baseline_jpeg(img, quality=94)
 
