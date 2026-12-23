@@ -399,6 +399,8 @@ def filter_active_tasks(
         updated_at = float(t.get("updated_at", 0) or 0)
         if src in allowed and updated_at > 0 and (cur_now - updated_at) <= win:
             tid = str(t.get("id") or t.get("project") or "")
+            if src == "antigravity" and tid and is_subagent(tid):
+                continue
             if tid and tid not in by_id:
                 by_id[tid] = t
 
@@ -1421,7 +1423,25 @@ def extract_task_id(payload: Dict[str, Any]) -> str:
     ).strip()
 
 
-def is_subagent(conv_id: str) -> bool:
+def _payload_looks_like_subagent(payload: Optional[Dict[str, Any]]) -> bool:
+    if not payload or not isinstance(payload, dict):
+        return False
+    if str(payload.get("agentName") or "").strip():
+        return True
+    if str(payload.get("parentConversationId") or "").strip():
+        return True
+    cwd = str(payload.get("cwd") or "")
+    if "/.gemini/antigravity/" in cwd:
+        return True
+    for p in (payload.get("workspacePaths") or []):
+        if "/.gemini/antigravity/" in str(p or ""):
+            return True
+    return False
+
+
+def is_subagent(conv_id: str, payload: Optional[Dict[str, Any]] = None) -> bool:
+    if _payload_looks_like_subagent(payload):
+        return True
     if not conv_id:
         return False
 
@@ -1432,12 +1452,14 @@ def is_subagent(conv_id: str) -> bool:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
             try:
                 row = con.execute(
-                    "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?",
+                    "SELECT parent_conversation_id, nesting_depth, agent_name FROM conversation_summaries WHERE conversation_id = ?",
                     (conv_id,),
                 ).fetchone()
                 if row is not None:
-                    parent_id, depth = row[0] or "", int(row[1] or 0)
-                    return bool(parent_id.strip()) or depth > 0
+                    parent_id = (row[0] or "").strip()
+                    depth = int(row[1] or 0)
+                    agent_name = (row[2] or "").strip()
+                    return bool(parent_id) or depth > 0 or bool(agent_name)
                 prow = con.execute(
                     "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?",
                     (conv_id,),
@@ -1469,7 +1491,8 @@ def is_subagent(conv_id: str) -> bool:
             meta = conv.get("metadata", {})
             root_id = str(meta.get("rootConversationId") or "").strip()
             parent_id = str(meta.get("parentConversationId") or "").strip()
-            if parent_id or (root_id and root_id != conv_id):
+            agent_name = str(meta.get("agentName") or conv.get("agentName") or "").strip()
+            if parent_id or agent_name or (root_id and root_id != conv_id):
                 return True
         except Exception:
             pass
@@ -1479,7 +1502,7 @@ def is_subagent(conv_id: str) -> bool:
 def cmd_hook_working() -> None:
     payload = _read_stdin_json()
     tid = extract_task_id(payload)
-    if is_subagent(tid):
+    if is_subagent(tid, payload):
         sys.stdout.write("{}\n")
         sys.stdout.flush()
         return
@@ -1493,7 +1516,7 @@ def cmd_hook_working() -> None:
 def cmd_hook_waiting(hold_sec: float = 12.0, idle_sec: float = 120.0) -> None:
     payload = _read_stdin_json()
     tid = extract_task_id(payload)
-    if is_subagent(tid):
+    if is_subagent(tid, payload):
         sys.stdout.write("{}\n")
         sys.stdout.flush()
         return
@@ -1515,7 +1538,7 @@ def cmd_hook_waiting(hold_sec: float = 12.0, idle_sec: float = 120.0) -> None:
 def cmd_hook_stop(hold_sec: float = 8.0, quota_sec: float = 6.0, idle_sec: float = 120.0) -> None:
     payload = _read_stdin_json()
     tid = extract_task_id(payload)
-    if is_subagent(tid):
+    if is_subagent(tid, payload):
         sys.stdout.write("{}\n")
         sys.stdout.flush()
         return
